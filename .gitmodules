@@ -1,0 +1,3 @@
+[submodule "vendor/cu_hpc_hmmer"]
+	path = vendor/cu_hpc_hmmer
+	url = https://github.com/NVIDIA/cu_hpc_hmmer
