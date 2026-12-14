@@ -1,0 +1,23 @@
+diff --git a/impl_cuda/cuda_helpers.cuh b/impl_cuda/cuda_helpers.cuh
+index e5bd225..e20c343 100644
+--- a/impl_cuda/cuda_helpers.cuh
++++ b/impl_cuda/cuda_helpers.cuh
+@@ -243,7 +243,7 @@ __device__ VAL_T __warp_reduce(VAL_T val) {
+         static_assert(0 == (WSIZE & (WSIZE-1)));
+ 
+         const unsigned int mask = get_mask<WSIZE>();
+-
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+         if constexpr((::cuda::std::is_same<VAL_T,          int>::value ||
+                       ::cuda::std::is_same<VAL_T, unsigned int>::value) &&
+                       OP_T::IS_PRIM) {
+@@ -255,6 +255,9 @@ __device__ VAL_T __warp_reduce(VAL_T val) {
+                         static_assert(false_trap<OP_T>::value, "Unsupported reduction operation for 32-bit integers!");
+                 }
+         } else {
++#else
++        {
++#endif
+                  if constexpr(WSIZE == 0) {
+                         int wsize = min(blockDim.x, WARP_SIZE);
+                         for(int i = wsize/2; i; i /= 2) {

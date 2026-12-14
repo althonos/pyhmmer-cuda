@@ -1,0 +1,13 @@
+diff --git a/impl_cuda/cuMSV.cu b/impl_cuda/cuMSV.cu
+index 9afe4b1..695522d 100644
+--- a/impl_cuda/cuMSV.cu
++++ b/impl_cuda/cuMSV.cu
+@@ -246,7 +246,7 @@ void SSV_k(const __grid_constant__ ssvmsv_param_t p,
+         const int lid = threadIdx.x % WARP_SIZE;
+ 
+         unsigned int mask = __match_any_sync(FULL_MASK, seq);
+-        maxE = __reduce_max_sync(mask, maxE);
++        maxE = __warp_reduce<WARP_SIZE, OP_MAX>(maxE);
+ 
+         if (lid == __ffs(mask)-1) {
+                 atomicMax(partialMax+seq, maxE);
