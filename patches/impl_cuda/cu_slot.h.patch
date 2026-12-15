@@ -1,0 +1,13 @@
+diff --git a/impl_cuda/cu_slot.h b/impl_cuda/cu_slot.h
+index bda66c1..38c37cb 100644
+--- a/impl_cuda/cu_slot.h
++++ b/impl_cuda/cu_slot.h
+@@ -7,6 +7,8 @@
+ #ifndef __CU_SLOT_H__
+ #define __CU_SLOT_H__
+ 
++#include <omp.h>
++
+ /* NUMA-aware pool of GPU work slots.
+  *
+  * A "slot" is one unit of concurrent GPU work: a CUDA stream on one device plus
