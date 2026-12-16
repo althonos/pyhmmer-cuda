@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core >=0.11", "cython >=3.0", "pyhmmer ~=0.12.0"]
+requires = ["scikit-build-core >=0.11", "cython >=3.0", "pyhmmer ~=0.12.0", "cuda.bindings ~=13.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -18,7 +18,7 @@ dependencies = [
 [tool.scikit-build]
 build-dir = "build/{build_type}"
 editable.rebuild = true
-editable.verbose = false
+editable.verbose = true
 sdist.exclude = [
     "backup",
     "build",
