@@ -57,6 +57,8 @@ from pyhmmer.plan7 cimport (
 # --- CUDA imports -----------------------------------------------------------
 
 cimport cuda.bindings.cyruntime
+cimport cuda.bindings.cydriver 
+from cuda.bindings.cydriver cimport CUresult
 from cuda.bindings.cyruntime cimport cudaError_t
 
 cimport libcuhmm.oprofile
@@ -93,7 +95,8 @@ ctypedef fused SearchQuery:
 
 # ---
 
-cdef size_t   HMMER_TARGET_LIMIT = 100000
+cdef size_t MAX_DEVICES = 16
+cdef size_t HMMER_TARGET_LIMIT = 100000
 cdef size_t INITIAL_SEQLEN_ALLOC_SIZE = 360 
 cdef size_t INITIAL_DEV_OPROFILE_SIZE = 1024 * 1024 
 
@@ -308,6 +311,54 @@ cdef class CUDAPipeline(Pipeline):
         object targets,
     ):
         raise NotImplementedError("CUDAPipeline.scan_Seq")
+
+
+cdef class CUDASlotPool:
+
+    cdef slotPool_t* _pool
+
+    def __cinit__(self):
+        self._pool = NULL
+
+    def __init__(
+        self,
+        devices=[0],
+        *,
+        nstream=6,
+        seq_buffer_len=20000,
+    ):
+        cdef int[16] devs
+        cdef int navail = 0
+        cdef int ndev   = 0
+
+        # if cuda.bindings.cydriver.cuDeviceGetCount(&navail) != CUresult.CUDA_SUCCESS:
+        #     raise RuntimeError("failed to acquire device count")
+
+        ndev = len(devices)
+        if ndev == 0:
+            raise ValueError(f"no devices given")
+
+        for i, d in enumerate(devices):
+            # if d >= navail:
+            #     raise ValueError(f"invalid device: {d!r}")
+            devs[i] = d
+
+        libcuhmm.cu_slot.slotPoolDestroy(self._pool)
+        self._pool = libcuhmm.cu_slot.slotPoolCreate(
+            ndev,
+            devs,
+            nstream,
+            seq_buffer_len, 
+            INITIAL_SEQLEN_ALLOC_SIZE,
+            INITIAL_DEV_OPROFILE_SIZE,
+        )
+        if self._pool is NULL:
+            raise RuntimeError("failed to create slot pool")
+
+    def __dealloc__(self):
+        libcuhmm.cu_slot.slotPoolDestroy(self._pool)
+        self._pool = NULL    
+
 
 
 # --- Functions --------------------------------------------------------------
@@ -555,14 +606,15 @@ cdef extern from * nogil:
         void *outinfo
     )
 
-cdef void _check_cuda(cudaError_t err) nogil:
+cdef int _check_cuda(cudaError_t err) except 1 nogil:
     cdef const char* s
     if err != cuda.bindings.cyruntime.cudaSuccess:
         s = cuda.bindings.cyruntime.cudaGetErrorString(err)
         raise RuntimeError("CUDA error encountered: {}", s.encode('ascii'))
+    return 0
 
 
-cdef void _hmm_buffer_convert_single(P7_OPROFILE* om, cudaHmmData_t* cuhmms) nogil:
+cdef int _hmm_buffer_convert_single(P7_OPROFILE* om, cudaHmmData_t* cuhmms) except 1 nogil:
     # hmm_buffer_convert adapted for a single P7_OPROFILE
     libcuhmm.oprofile.optProfile_from_p7Opt_getSize(om, cuhmms.cuOP_h)
     cuhmms.offs[0] = 0
@@ -572,15 +624,18 @@ cdef void _hmm_buffer_convert_single(P7_OPROFILE* om, cudaHmmData_t* cuhmms) nog
         cuhmms.alloc_size = memsize*2
         _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void **> &cuhmms.memptr_h, cuhmms.alloc_size))
     libcuhmm.oprofile.optProfile_from_p7Opt_convert_extmem(om, cuhmms.cuOP_h, cuhmms.memptr_h)
+    return 0
 
 
-cdef void _seq_buffer_convert(ESL_SQ **seqs, int nseq, size_t totlen, cudaSeqData_t *cuseqs) nogil:
+cdef int _seq_buffer_convert(ESL_SQ **seqs, int nseq, size_t totlen, cudaSeqData_t *cuseqs) except 1 nogil:
     libcuhmm.cu_hpc_utils.seq_buffer_concat(nseq, totlen, seqs, cuseqs)
+    return 0
 
 
 def run(
     HMM hmm, 
     DigitalSequenceBlock sequences, 
+    CUDASlotPool pool,
     *, 
     int ndev=1, 
     int nstream=6, 
@@ -595,7 +650,7 @@ def run(
     devs[0] = 0
     node = 0
 
-    cdef slotPool_t*    pool   = NULL
+    cdef slotPool_t*    cupool = pool._pool
     cdef cudaSeqData_t* cuseqs = NULL
     cdef cudaHmmData_t* cuhmms = NULL
 
@@ -624,17 +679,6 @@ def run(
             cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(hmm_buffer_len)
             assert cuhmms
 
-            printf("Creating pool\n")
-            pool = libcuhmm.cu_slot.slotPoolCreate(
-                ndev,
-                devs,
-                nstream,
-                seq_buffer_len, 
-                INITIAL_SEQLEN_ALLOC_SIZE,
-                INITIAL_DEV_OPROFILE_SIZE,
-            )
-            assert pool
-
             printf("first model buffer\n")
             # hstatus = get_hmm_buffer(hmm_stream, hmm_buffer_len, &nhmm_curr, hmms_curr, cuhmms_curr, &outinfo);
             _hmm_buffer_convert_single(om, cuhmms)
@@ -648,7 +692,7 @@ def run(
             # hmm_counter = 0
 
             # node = 0
-            sinfo = libcuhmm.cu_slot.slotGet(node, pool)
+            sinfo = libcuhmm.cu_slot.slotGet(node, cupool)
             printf("process_seqs\n")
             _process_seqs(
                 sinfo,
@@ -659,10 +703,9 @@ def run(
                 sequences._refs,
                 NULL, #outinfo,
             )
-            libcuhmm.cu_slot.slotPut(sinfo, pool)
+            libcuhmm.cu_slot.slotPut(sinfo, cupool)
 
     finally:
-        libcuhmm.cu_slot.slotPoolDestroy(pool)
         libcuhmm.cu_hpc_utils.destroyCudaHmmbuf(cuhmms)
         libcuhmm.cu_hpc_utils.destroyCudaSeqbuf(cuseqs)
 
