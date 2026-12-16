@@ -95,14 +95,15 @@ macro(cython_extension _name)
   # Generate C file from Cython file
   add_custom_command(
     OUTPUT 
-      ${_name}.c
+      ${_name}.cpp
     COMMENT
-      "Cythonizing ${_name}.pyx to ${_name}.c"
+      "Cythonizing ${_name}.pyx to ${_name}.cpp"
     COMMAND
       Python::Interpreter -m cython
         "${CMAKE_CURRENT_SOURCE_DIR}/${_name}.pyx"
-        --output-file ${_name}.c
+        --output-file ${_name}.cpp
         --depfile
+        -+
         -I "${PYHMMER_LIBS_DIR}/include"
         -I "${CYTHON_HEADERS_DIR}"
         ${CYTHON_DIRECTIVES}
@@ -110,7 +111,7 @@ macro(cython_extension _name)
     MAIN_DEPENDENCY
       ${_name}.pyx
     DEPFILE
-      ${_name}.c.dep
+      ${_name}.cpp.dep
     VERBATIM)
 
   # Build fully-qualified module name as the target name
@@ -118,20 +119,24 @@ macro(cython_extension _name)
   string(REPLACE "/" "." _target ${_dest_folder}.${_name})
 
   # Add Python module
-  set(EXTENSION_SOURCES ${_name}.pyx ${_name}.c)
+  set(EXTENSION_SOURCES ${_name}.pyx ${_name}.cpp)
   if(EXISTS ${_name}.pxd)
     set(EXTENSION_SOURCES ${EXTENSION_SOURCES} ${_name}.pxd)
   endif()
-    if((NOT "${SKBUILD_SABI_VERSION}" STREQUAL "") AND (NOT CMAKE_BUILD_TYPE STREQUAL Debug))
+  if((NOT "${SKBUILD_SABI_VERSION}" STREQUAL "") AND (NOT CMAKE_BUILD_TYPE STREQUAL Debug))
     message(STATUS "Building in Limited API mode for Python: ${SKBUILD_SABI_VERSION}")
     python_add_library(${_target} MODULE WITH_SOABI USE_SABI "${SKBUILD_SABI_VERSION}" ${EXTENSION_SOURCES})
   else()
-    message(STATUS "Building in latest API mode for Python: ${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}")
+    message(STATUS "Building in latest API mode for Python: T${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}")
     python_add_library(${_target} MODULE WITH_SOABI ${EXTENSION_SOURCES})
   endif()
   set_target_properties(${_target} PROPERTIES OUTPUT_NAME ${_name} )
   target_include_directories(${_target} AFTER PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${PYTHON_EXTENSIONS_SOURCE_DIR}")  
-  target_link_libraries(${_target} PUBLIC ${CYTHON_EXTENSION_LINKS})
+  target_link_directories(${_target} PUBLIC ${PyHMMER_PREFIX})
+  foreach(_link IN LISTS CYTHON_EXTENSION_LINKS)
+    message(STATUS "Linking to ${_link}")
+    target_link_libraries(${_target} PUBLIC ${_link})
+  endforeach()
   target_compile_definitions(${_target} PRIVATE CYTHON_USE_PYLONG_INTERNALS=0)
   if(HAVE_PYINTERPRETERSTATE_GETID)
     target_compile_definitions(${_target} PUBLIC HAVE_PYINTERPRETERSTATE_GETID)
@@ -152,7 +157,7 @@ macro(cython_extension _name)
   message(DEBUG "Install folder for extension ${_name}: ${_dest_folder}")
 
   # Patch the RPATH to the installed libs (only if libs are installed locally)
-  if(DEFINED PYHMMER_INSTALL_LIBS_DIR)
+  if(DEFINED PYHMMER_CUDA_INSTALL_LIBS_DIR)
     cmake_path(SET _path NORMALIZE ${_dest_folder})
     string(REPLACE "/" ";" _components ${_path})
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -163,7 +168,7 @@ macro(cython_extension _name)
     foreach(_x IN LISTS _components)
       string(APPEND _rpath "../")
     endforeach()
-    string(APPEND _rpath "${PYHMMER_INSTALL_LIBS_DIR}")
+    string(APPEND _rpath "${PYHMMER_CUDA_INSTALL_LIBS_DIR}")
     set_target_properties(${_target} PROPERTIES INSTALL_RPATH ${_rpath})
     message(DEBUG "RPATH for extension ${_name}: ${_rpath}")
   endif()

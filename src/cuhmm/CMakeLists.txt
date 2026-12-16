@@ -1,29 +1,7 @@
-# # --- Handle config.h generation *a la* ./configure ----------------------------
+# --- Handle requirements ------------------------------------------------------\
 
-# include(CheckIncludeFile)
-# include(CheckFunctionExists)
-
-# CHECK_INCLUDE_FILE("alloca.h" HAVE_ALLOCA_H)
-
-# set(INFERNAL_DATE "Sep 2023")
-# set(INFERNAL_COPYRIGHT "Copyright (C) 2023 Howard Hughes Medical Institute.")
-# set(INFERNAL_LICENSE  "Freely distributed under the BSD open source license.")
-# set(INFERNAL_VERSION "0.49")
-# set(INFERNAL_URL "http://bioeasel.org/")
-
-# configure_file(config.h.cmake config.h)
-# file(READ ${CMAKE_CURRENT_BINARY_DIR}/config.h CONFIG_H)
-
-# message(DEBUG "-- Show configuration ")
-# message(DEBUG "HAVE_ALLOCA_H: ${HAVE_ALLOCA_H}")
-# message(DEBUG "-- Dumping config.h --")
-# message(DEBUG "${CONFIG_H}")
-# message(DEBUG "-- End config.h --")
-
-# set(INFERNAL_PATCHED_SOURCES
-#     ${INFERNAL_PATCHED_SOURCES}
-#     ${CMAKE_CURRENT_BINARY_DIR}/config.h
-# )
+find_package(OpenMP REQUIRED)
+find_package(CUDAToolkit REQUIRED)
 
 # --- Manually declare required sources only -----------------------------------
 
@@ -115,32 +93,56 @@ foreach(_file IN ITEMS ${CUHMM_SOURCES})
     set(CUHMM_PATCHED_SOURCES ${CUHMM_PATCHED_SOURCES} ${CMAKE_CURRENT_BINARY_DIR}/${_file})
 endforeach()
 
+# --- Rename `oprofile.cu` to prevent compilation as CUDA ----------------------
+
+add_custom_command(
+    OUTPUT
+        impl_cuda/oprofile.c 
+    COMMENT
+        "Renaming oprofile.cu to oprofile.c"
+    COMMAND
+        cmake -E copy ${CMAKE_CURRENT_BINARY_DIR}/impl_cuda/oprofile.cu ${CMAKE_CURRENT_BINARY_DIR}/impl_cuda/oprofile.c
+    DEPENDS
+        ${CMAKE_CURRENT_BINARY_DIR}/impl_cuda/oprofile.cu
+)
+
+set(CUHMM_PATCHED_SOURCES 
+    ${CUHMM_PATCHED_SOURCES}
+    ${CMAKE_CURRENT_BINARY_DIR}/impl_cuda/oprofile.c
+)
+
 # --- Build libcuhmm with copied/patched sources ----------------------------
 
 add_library(libcuhmm ${CUHMM_PATCHED_SOURCES})
 target_include_directories(libcuhmm PUBLIC ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/impl_cuda)
+
+# User PyHMMER as a provider of the HMMER libraries and headers
 target_include_directories(libcuhmm PUBLIC ${PyHMMER_INCLUDE_DIRS})
-target_include_directories(libcuhmm PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_libraries(libcuhmm PUBLIC ${PyHMMER_LIBRARIES})
+
+# Setup build for CUDA using separable compilation for the various kernels
+target_include_directories(libcuhmm PUBLIC ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 set_target_properties(libcuhmm PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 target_compile_definitions(libcuhmm PUBLIC USE_S16X2_VERSION)
+target_link_libraries(libcuhmm PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(libcuhmm PRIVATE CUDA::nvml CUDA::cudart)
 
 # # --- Install shared libraries & headers if required ---------------------------
 
-# if(DEFINED PYHMMER_CUDA_INSTALL_LIBS_DIR)
-#     install(TARGETS libinfernal DESTINATION "${SKBUILD_PLATLIB_DIR}/${PYHMMER_CUDA_INSTALL_LIBS_DIR}")
-#     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-#         set_target_properties(libinfernal PROPERTIES INSTALL_RPATH "@loader_path/")
-#     else()
-#         set_target_properties(libinfernal PROPERTIES INSTALL_RPATH "\$ORIGIN/")
-#     endif()
-#     cmake_path(APPEND SKBUILD_PLATLIB_DIR "${PYHMMER_CUDA_INSTALL_LIBS_DIR}" "include" "libinfernal" OUTPUT_VARIABLE INCLUDE_DEST_FOLDER)
-#     foreach(_file IN ITEMS ${INFERNAL_PATCHED_SOURCES})
-#          cmake_path(GET _file EXTENSION LAST_ONLY _ext)
-#          if(_ext STREQUAL ".h")
-#             cmake_path(RELATIVE_PATH _file BASE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" OUTPUT_VARIABLE _local)
-#             cmake_path(GET _local PARENT_PATH _dest)
-#             install(FILES "${_file}" DESTINATION "${INCLUDE_DEST_FOLDER}/${_dest}")
-#          endif()
-#     endforeach()
-# endif()
+if(DEFINED PYHMMER_CUDA_INSTALL_LIBS_DIR)
+    install(TARGETS libcuhmm DESTINATION "${SKBUILD_PLATLIB_DIR}/${PYHMMER_CUDA_INSTALL_LIBS_DIR}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        set_target_properties(libcuhmm PROPERTIES INSTALL_RPATH "@loader_path/pyhmmer.libs")
+    else()
+        set_target_properties(libcuhmm PROPERTIES INSTALL_RPATH "\$ORIGIN/../pyhmmer.libs")
+    endif()
+    cmake_path(APPEND SKBUILD_PLATLIB_DIR "${PYHMMER_CUDA_INSTALL_LIBS_DIR}" "include" "libcuhmm" OUTPUT_VARIABLE INCLUDE_DEST_FOLDER)
+    foreach(_file IN ITEMS ${CUHMM_PATCHED_SOURCES})
+         cmake_path(GET _file EXTENSION LAST_ONLY _ext)
+         if(_ext STREQUAL ".h")
+            cmake_path(RELATIVE_PATH _file BASE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" OUTPUT_VARIABLE _local)
+            cmake_path(GET _local PARENT_PATH _dest)
+            install(FILES "${_file}" DESTINATION "${INCLUDE_DEST_FOLDER}/${_dest}")
+         endif()
+    endforeach()
+endif()

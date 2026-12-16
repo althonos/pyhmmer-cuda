@@ -1,0 +1,19 @@
+diff --git a/impl_cuda/oprofile.h b/impl_cuda/oprofile.h
+index 4a4968e..92a4937 100644
+--- a/impl_cuda/oprofile.h
++++ b/impl_cuda/oprofile.h
+@@ -214,12 +214,13 @@ typedef struct {
+ #include "cuBck.h"
+ 
+ #if !defined __CUDACC__
+-#include "hmmer.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++#include "hmmer.h"
++
+ #if 0
+ oprofile_t *optProfileGet_from_p7Opt(int ndevice, int *devices, P7_OPROFILE *p7_op);
+ #endif

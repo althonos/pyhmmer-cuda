@@ -1,7 +1,28 @@
 # coding: utf-8
 # cython: language_level=3
 
+# Patch to ensure that HMMER and easel are included with the C ABI --
+# otherwise the name mangling fucks up the linking to the PyHMMER
+# binaries
+# (and we have to use C++ ABI otherwise we can't use the cuda.bindings
+# Cython headers which are extern C++...)
+cdef extern from *:
+    """
+    #ifdef __cplusplus
+    extern "C" {
+    #endif
+    #include "easel.h"
+    #include "hmmer.h"
+    #ifdef __cplusplus
+    }
+    #endif
+    """
+
 # --- C imports --------------------------------------------------------------
+
+cimport openmp
+from libc.stdlib cimport malloc, free
+from libc.stdio cimport printf
 
 cimport libeasel
 cimport libhmmer.p7_bg
@@ -10,6 +31,7 @@ cimport libhmmer.p7_profile
 cimport libhmmer.p7_tophits
 cimport libhmmer.impl.p7_oprofile
 from libeasel.sq cimport ESL_SQ
+from libhmmer.logsum cimport p7_FLogsumInit
 from libhmmer.p7_bg cimport P7_BG
 from libhmmer.p7_pipeline cimport P7_PIPELINE, p7_pipemodes_e, p7_zsetby_e, p7_strands_e, p7_complementarity_e
 from libhmmer.p7_hit cimport p7_hitflags_e, P7_HIT
@@ -32,7 +54,22 @@ from pyhmmer.plan7 cimport (
     OptimizedProfile,
 )
 
+# --- CUDA imports -----------------------------------------------------------
+
+cimport cuda.bindings.cyruntime
+from cuda.bindings.cyruntime cimport cudaError_t
+
+cimport libcuhmm.oprofile
+cimport libcuhmm.cu_slot
+cimport libcuhmm.cu_hpc_utils
+from libcuhmm.oprofile cimport oprofile_t
+from libcuhmm.cu_slot cimport slotPool_t, slotInfo_t
+from libcuhmm.cu_hpc_utils cimport cudaHmmData_t, cudaSeqData_t
+from libcuhmm.cu_hpc_globals cimport hmmBuffer_t
+
 # --- Python imports ---------------------------------------------------------
+
+import threading
 
 from pyhmmer.errors import (
     AllocationError,
@@ -57,21 +94,8 @@ ctypedef fused SearchQuery:
 # ---
 
 cdef size_t   HMMER_TARGET_LIMIT = 100000
-
-
-# ---
-
-
-cdef extern from "hpc_globals.h" nogil:
-
-    ctypedef struct hmmBuffer_t:
-        P7_BG *bg
-        P7_PIPELINE *pli
-        P7_TOPHITS *th
-        P7_OPROFILE *om
-        # omp_lock_t merge_lock
-
-
+cdef size_t INITIAL_SEQLEN_ALLOC_SIZE = 360 
+cdef size_t INITIAL_DEV_OPROFILE_SIZE = 1024 * 1024 
 
 # ---
 
@@ -95,31 +119,6 @@ cdef class CUDAPipeline(Pipeline):
         )
 
     # --- Utils --------------------------------------------------------------
-
-    # cdef int _save_cutoff_parameters(self) except 1:
-    #     assert self._pli != NULL
-    #     self._cutoff_save = {
-    #         "T": self._pli.T,
-    #         "domT": self._pli.domT,
-    #         "by_E": self._pli.by_E,
-    #         "dom_by_E": self._pli.dom_by_E,
-    #         "incT": self._pli.incT,
-    #         "incdomT": self._pli.incdomT,
-    #         "inc_by_E": self._pli.inc_by_E,
-    #         "incdom_by_E": self._pli.incdom_by_E,
-    #     }
-    #     return 0
-
-    # cdef int _restore_cutoff_parameters(self) except 1:
-    #     assert self._pli != NULL
-    #     self._pli.T = self._cutoff_save['T']
-    #     self._pli.domT = self._cutoff_save['domT']
-    #     self._pli.by_E = self._cutoff_save['by_E']
-    #     self._pli.dom_by_E = self._cutoff_save['dom_by_E']
-    #     self._pli.incT = self._cutoff_save['incT']
-    #     self._pli.incdomT = self._cutoff_save['incdomT']
-    #     self._pli.inc_by_E = self._cutoff_save['inc_by_E']
-    #     self._pli.incdom_by_E = self._cutoff_save['incdom_by_E']
 
     cdef P7_OPROFILE* _get_om_from_query(self, SearchQuery query, int L = L_HINT) except NULL:
         assert self._pli != NULL
@@ -207,7 +206,10 @@ cdef class CUDAPipeline(Pipeline):
         elif SearchQuery is OptimizedProfile:
             om = self._get_om_from_query[OptimizedProfile](query, L=L)
 
-        # --- Check objects ----------------------------------------------------
+        # --- CUDA runtime----------------------------------------------------
+
+
+
 
         # with nogil:
         #     # make sure the pipeline is set to search mode and ready for a new HMM
@@ -308,5 +310,368 @@ cdef class CUDAPipeline(Pipeline):
         raise NotImplementedError("CUDAPipeline.scan_Seq")
 
 
-def it_works():
-    return False
+# --- Functions --------------------------------------------------------------
+
+cdef extern from * nogil:
+    r"""
+    int g_work_counter;
+    int g_do_proc_work;
+    int g_do_proc_cpu_work;
+
+    static int _process_seqs(slotInfo_t *sinfo,
+                        cudaSeqData_t *cuseqs,
+                        oprofile_t *cuOP_h,
+                        hmmBuffer_t *hmm,
+                        int nseq,
+                        ESL_SQ **seqs,
+                        void *outinfo) {
+
+#define CHECK_CUDA(call) {                                                   \
+    cudaError_t err = call;                                                    \
+    if( cudaSuccess != err) {                                                \
+        fprintf(stderr, "Cuda error in file '%s' in line %i : %s.\n",        \
+                __FILE__, __LINE__, cudaGetErrorString( err) );              \
+        exit(EXIT_FAILURE);                                                  \
+    }}
+
+        // PUSH_RANGE(__func__, NVTX_GREEN);
+        if (nseq) {
+
+                int dev = sinfo->dev;
+                cuFilterCtx_t *ctx = sinfo->ctx;
+                cudaStream_t stream = sinfo->stream;
+
+                // ESL_GETOPTS *go = outinfo->go;
+                ESL_GETOPTS *go = NULL;
+
+                CHECK_CUDA(cudaSetDevice(dev));
+
+                optProfileHostToDev(dev, cuOP_h, sinfo->cuOP_d, stream);
+
+                //printf("%d: launching kernel on GPU %d!\n", omp_get_thread_num(), dev);
+
+                // H2D copy of profile data
+                // for now, at read time, each  profile
+                // is uploaded into each GPU memory
+
+                // from p7_pipeline_Create()
+                //double F1 = ((go && esl_opt_IsOn(go, "--F1")) ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F1")) : 0.02);
+                //double F2 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F2")) : 1e-3);
+                //double F3 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F3")) : 1e-5);
+                double F1 = 0.02;
+                double F2 = 1e-3;
+                double F3 = 1e-5;
+
+                printf("F1: %lf, F2: %lf, F3: %lf\n", F1, F2, F3);
+#if 1
+                // wait for sequence buffer prefetch;
+                // this is not strictly necessary as if a transfer hasn't
+                // concluded the final parts will be fetched from host mem
+                for(int i = 0; i < cuseqs->ndev; i++) {
+                        if (cuseqs->devs[i] == dev) {
+                                CHECK_CUDA(cudaStreamSynchronize(cuseqs->stream[i]));
+                                break;
+                        }
+                }
+#endif
+                // double t = Wtime();
+
+                //call cuda kernels on (cuseqs->[nseq, offs_d, seqs_d], cuOP_d)
+                cuMSVFilter( ctx, sinfo->cuOP_d, F1, nseq, cuseqs->seqOff_m, cuseqs->seqBuf_m, stream);
+                cuBiasFilter(ctx, sinfo->cuOP_d, F1,       cuseqs->seqOff_m, cuseqs->seqBuf_m, stream);
+                cuVitFilter( ctx, sinfo->cuOP_d, F2,       cuseqs->seqOff_m, cuseqs->seqBuf_m, stream);
+                cuFwdFilter( ctx, sinfo->cuOP_d, F3,       cuseqs->seqOff_m, cuseqs->seqBuf_m, stream);
+                cuBckFilter( ctx, sinfo->cuOP_d,           cuseqs->seqOff_m, cuseqs->seqBuf_m, stream);
+
+                // t = Wtime()-t;
+                // printf("time to process %lld seqs in device: %lf secs, model size: %d\n", nseq, t, hmm->om->M); fflush(stdout);
+#if 1
+                printf("%lld seqs passed MSV filter\n", ctx->msvPassNum_h[0]);
+                printf("%lld seqs passed Bias filter\n", ctx->biasPassNum_h[0]);
+                printf("%lld seqs passed Viterbi filter\n", ctx->vitPassNum_h[0]);
+                printf("%lld seqs passed Forward filter\n", ctx->fwdPassNum_h[0]);
+#endif
+                long long npass = ctx->fwdPassNum_h[0];
+
+                // g_do_proc_cpu_work always 1 unless we are timing a run with I/O, buffer prep and GPU processing only
+                if (g_do_proc_cpu_work && npass) {
+                        // copy xmx offsets of passed sequences
+                        CHECK_CUDA(cudaMemcpyAsync(sinfo->xmxOff_h,
+                                                   ctx->fwdXmxOff_d,
+                                                   sizeof(*sinfo->xmxOff_h)*(npass+1),
+                                                   cudaMemcpyDeviceToHost,
+                                                   stream));
+
+                        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                        // copy back info of passed sequences:
+                        // * indices
+                        // * fwd scores
+                        // * bckHasOwnScale_h
+                        CHECK_CUDA(cudaMemcpyAsync(sinfo->fwdPassInd_h,
+                                                   ctx->fwdPassInd_d,
+                                                   sizeof(*sinfo->fwdPassInd_h)*npass,
+                                                   cudaMemcpyDeviceToHost,
+                                                   stream));
+                        CHECK_CUDA(cudaMemcpyAsync(sinfo->fwdPassScr_h,
+                                                   ctx->fwdPassScr_d,
+                                                   sizeof(*sinfo->fwdPassScr_h)*npass,
+                                                   cudaMemcpyDeviceToHost,
+                                                   stream));
+                        CHECK_CUDA(cudaMemcpyAsync(sinfo->bckHasOwnScale_h,
+                                                   ctx->bckHasOwnScale_d,
+                                                   sizeof(*sinfo->bckHasOwnScale_h)*npass,
+                                                   cudaMemcpyDeviceToHost,
+                                                   stream));
+
+                        long long xmxBufLen = sinfo->xmxOff_h[npass];
+
+                        size_t xmx_sz = sizeof(*sinfo->fwdXmxBuf_h)*xmxBufLen;
+                        if (xmx_sz > sinfo->xmxBuf_alloc) {
+#if 1
+                                printf("[%d], %s: reallc'ing sinfo->[fwd|bck]XmxBuf_h from size %zu to %zu\n",
+                                        omp_get_thread_num(), __func__, sinfo->xmxBuf_alloc, xmx_sz);
+#endif
+                                CHECK_CUDA(cudaFreeHost(sinfo->fwdXmxBuf_h));
+                                CHECK_CUDA(cudaFreeHost(sinfo->bckXmxBuf_h));
+
+                                sinfo->xmxBuf_alloc = xmx_sz;
+
+                                CHECK_CUDA(cudaMallocHost((void  **)&sinfo->fwdXmxBuf_h, sinfo->xmxBuf_alloc));
+                                CHECK_CUDA(cudaMallocHost((void  **)&sinfo->bckXmxBuf_h, sinfo->xmxBuf_alloc));
+                        }
+
+                        // copy xmx buffers of passed sequences
+                        CHECK_CUDA(cudaMemcpyAsync(sinfo->fwdXmxBuf_h,
+                                                   ctx->fwdXmxBuf_d,
+                                                   sizeof(*sinfo->fwdXmxBuf_h)*xmxBufLen,
+                                                   cudaMemcpyDeviceToHost,
+                                                   stream));
+
+                        CHECK_CUDA(cudaMemcpyAsync(sinfo->bckXmxBuf_h,
+                                                   ctx->bckXmxBuf_d,
+                                                   sizeof(*sinfo->bckXmxBuf_h)*xmxBufLen,
+                                                   cudaMemcpyDeviceToHost,
+                                                   stream));
+
+                        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                        // copy passed sequences data back on cpu in the
+                        // buffers of the corresponding ESL_SQ structures
+
+                        ESL_SQ **seqs_compact = (ESL_SQ **)malloc(sizeof(*seqs_compact)*npass);
+                        float *fwdPassScr = (float *)malloc(sizeof(*fwdPassScr)*npass);
+                        unsigned char *bckHasOwnScale = (unsigned char *)malloc(sizeof(*bckHasOwnScale)*npass);
+
+                        long long *xmxOff = (long long *)malloc(sizeof(*xmxOff)*(npass+1));
+
+                        memcpy(fwdPassScr, sinfo->fwdPassScr_h, sizeof(*fwdPassScr)*npass);
+                        memcpy(bckHasOwnScale, sinfo->bckHasOwnScale_h, sizeof(*bckHasOwnScale)*npass);
+                        memcpy(xmxOff, sinfo->xmxOff_h, sizeof(*xmxOff)*(npass+1));
+
+                        for(int j = 0; j < npass; j++) {
+                                seqs_compact[j] = seqs[sinfo->fwdPassInd_h[j]];
+                        }
+
+                        const long long xlen = sinfo->xmxOff_h[npass];
+
+                        float *fwdXmxBuf = (float *)malloc(sizeof(*fwdXmxBuf)*xlen);
+                        float *bckXmxBuf = (float *)malloc(sizeof(*bckXmxBuf)*xlen);
+
+                        memcpy(fwdXmxBuf, sinfo->fwdXmxBuf_h, sizeof(*fwdXmxBuf)*xlen);
+                        memcpy(bckXmxBuf, sinfo->bckXmxBuf_h, sizeof(*bckXmxBuf)*xlen);
+
+                        #pragma omp atomic update relaxed
+                        g_work_counter++;
+
+                        #pragma omp task affinity(fwdXmxBuf[0])
+                        printf("TODO: finishSeqCpu\n");
+                        /*finishSeqCpu(npass,
+                                     seqs_compact,
+                                     fwdPassScr,
+                                     bckHasOwnScale,
+                                     xmxOff,
+                                     fwdXmxBuf,
+                                     bckXmxBuf,
+                                     hmm,
+                                     outinfo);
+                        */
+                } // if (npass)
+
+                /*
+                // all of this just to report the correct
+                // number of sequences that passed each filter
+                // in the output ffs...
+                //P7_OPROFILE *om  = p7_oprofile_Copy(hmm->om);
+                //P7_PIPELINE *pli = p7_pipeline_Create(go, om->M, 100, FALSE, p7_SEARCH_SEQS);
+                P7_PIPELINE *pli = p7_pipeline_Create(go, hmm->om->M, 100, FALSE, p7_SEARCH_SEQS);
+                //P7_BG       *bg  = p7_bg_Create(outinfo->abc);
+
+                pli->n_past_msv  = ctx->msvPassNum_h[0];
+                pli->n_past_bias = ctx->biasPassNum_h[0];
+                pli->n_past_vit  = ctx->vitPassNum_h[0];
+                pli->n_past_fwd  = ctx->fwdPassNum_h[0];
+
+                // the total number of sequences and residues
+                // processed by a pipeline are accumulated in
+                // in the pli structure by p7_pli_NewSeq();
+                // in the CPU code this function is called
+                // for every sequence while in the GPU path
+                // it is called (above) only for those sequences
+                // that pass Forward thus we need to set their values
+                // here after the processing loop using the total
+                // number of sequences processed in this buffer
+                // and their total length
+                pli->nseqs = nseq;
+                pli->nres  = cuseqs->seqOff_m[nseq];
+
+                // fold this task's hits and pipeline statistics into the model's
+                // shared ones; no need for a critical
+                // section as the pipeline is only updated here, with one
+                // process_seqs() call per model
+                p7_pipeline_Merge(hmm->pli, pli);
+
+                //p7_oprofile_Destroy(om);
+                p7_pipeline_Destroy(pli);
+                //p7_bg_Destroy(bg);
+                */
+        }
+
+        // POP_RANGE;
+
+        return eslOK;
+}
+    """
+    int g_do_proc_work
+    int g_do_proc_cpu_work
+
+    int _process_seqs(
+        slotInfo_t *sinfo,
+        cudaSeqData_t *cuseqs,
+        oprofile_t *cuOP_h,
+        hmmBuffer_t *hmm,
+        int nseq,
+        ESL_SQ **seqs,
+        void *outinfo
+    )
+
+cdef void _check_cuda(cudaError_t err) nogil:
+    cdef const char* s
+    if err != cuda.bindings.cyruntime.cudaSuccess:
+        s = cuda.bindings.cyruntime.cudaGetErrorString(err)
+        raise RuntimeError("CUDA error encountered: {}", s.encode('ascii'))
+
+
+cdef void _hmm_buffer_convert_single(P7_OPROFILE* om, cudaHmmData_t* cuhmms) nogil:
+    # hmm_buffer_convert adapted for a single P7_OPROFILE
+    libcuhmm.oprofile.optProfile_from_p7Opt_getSize(om, cuhmms.cuOP_h)
+    cuhmms.offs[0] = 0
+    cdef size_t memsize = cuhmms.cuOP_h[0].totalMem_sz
+    if memsize > cuhmms.alloc_size:
+        _check_cuda(cuda.bindings.cyruntime.cudaFreeHost(cuhmms.memptr_h))
+        cuhmms.alloc_size = memsize*2
+        _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void **> &cuhmms.memptr_h, cuhmms.alloc_size))
+    libcuhmm.oprofile.optProfile_from_p7Opt_convert_extmem(om, cuhmms.cuOP_h, cuhmms.memptr_h)
+
+
+cdef void _seq_buffer_convert(ESL_SQ **seqs, int nseq, size_t totlen, cudaSeqData_t *cuseqs) nogil:
+    libcuhmm.cu_hpc_utils.seq_buffer_concat(nseq, totlen, seqs, cuseqs)
+
+
+def run(
+    HMM hmm, 
+    DigitalSequenceBlock sequences, 
+    *, 
+    int ndev=1, 
+    int nstream=6, 
+    size_t seq_buffer_len=20000, 
+    size_t hmm_buffer_len=1
+):
+    assert isinstance(hmm, HMM)
+    assert isinstance(sequences, DigitalSequenceBlock)
+
+    # manage devices
+    cdef int devs[1]
+    devs[0] = 0
+    node = 0
+
+    cdef slotPool_t*    pool   = NULL
+    cdef cudaSeqData_t* cuseqs = NULL
+    cdef cudaHmmData_t* cuhmms = NULL
+
+    cdef Background   bg   = Background(hmm.alphabet)
+    cdef Pipeline     pli  = Pipeline(hmm.alphabet)
+    cdef TopHits      th   = TopHits(hmm)
+    cdef P7_OPROFILE* om   = pli._get_om_from_query[HMM](hmm)
+    cdef size_t       tlen = sequences.total_length()
+
+    cdef hmmBuffer_t    hmmbuf
+    hmmbuf.om = om
+    hmmbuf.bg = bg._bg
+    hmmbuf.pli = pli._pli
+    hmmbuf.th = th._th
+    libhmmer.p7_pipeline.p7_pli_NewModel(hmmbuf.pli, hmmbuf.om, hmmbuf.bg)
+    openmp.omp_init_lock(&hmmbuf.merge_lock)
+
+    print("Initializing profile")
+    libcuhmm.oprofile.optProfileInit(devs[0])
+
+    try:
+        with nogil:
+            printf("Creating buffers\n")
+            cuseqs = libcuhmm.cu_hpc_utils.getCudaSeqbuf(ndev, devs, seq_buffer_len, INITIAL_SEQLEN_ALLOC_SIZE)
+            assert cuseqs
+            cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(hmm_buffer_len)
+            assert cuhmms
+
+            printf("Creating pool\n")
+            pool = libcuhmm.cu_slot.slotPoolCreate(
+                ndev,
+                devs,
+                nstream,
+                seq_buffer_len, 
+                INITIAL_SEQLEN_ALLOC_SIZE,
+                INITIAL_DEV_OPROFILE_SIZE,
+            )
+            assert pool
+
+            printf("first model buffer\n")
+            # hstatus = get_hmm_buffer(hmm_stream, hmm_buffer_len, &nhmm_curr, hmms_curr, cuhmms_curr, &outinfo);
+            _hmm_buffer_convert_single(om, cuhmms)
+
+            printf("first sequence buffer\n")
+            # sstatus = get_seq_buffer(sortseq, seq_stream, seq_buffer_len, &nseq_curr, seqs_curr, cuseqs_curr);
+            _seq_buffer_convert(sequences._refs, sequences._length, tlen, cuseqs)
+
+            # nslot = pool.total_slots
+            # hmm_x_slot = (nhmm + (nslot - 1)) / nslot
+            # hmm_counter = 0
+
+            # node = 0
+            sinfo = libcuhmm.cu_slot.slotGet(node, pool)
+            printf("process_seqs\n")
+            _process_seqs(
+                sinfo,
+                cuseqs,
+                cuhmms.cuOP_h,
+                &hmmbuf,
+                sequences._length,
+                sequences._refs,
+                NULL, #outinfo,
+            )
+            libcuhmm.cu_slot.slotPut(sinfo, pool)
+
+    finally:
+        libcuhmm.cu_slot.slotPoolDestroy(pool)
+        libcuhmm.cu_hpc_utils.destroyCudaHmmbuf(cuhmms)
+        libcuhmm.cu_hpc_utils.destroyCudaSeqbuf(cuseqs)
+
+
+# --- Initialization code ----------------------------------------------------
+
+# Init HMMER
+p7_FLogsumInit()
+
+g_work_counter = 0
+g_do_proc_work = 1
+g_do_proc_cpu_work = 1
