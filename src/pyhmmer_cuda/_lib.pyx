@@ -23,6 +23,7 @@ cdef extern from *:
 cimport openmp
 from libc.stdlib cimport malloc, free
 from libc.stdio cimport printf
+from libcpp.semaphore cimport counting_semaphore
 
 cimport libeasel
 cimport libhmmer.p7_bg
@@ -48,7 +49,7 @@ from pyhmmer.plan7 cimport (
     Background,
     Pipeline,
     TopHits,
-    HMM, 
+    HMM,
     HMMFile,
     Profile,
     OptimizedProfile,
@@ -57,7 +58,7 @@ from pyhmmer.plan7 cimport (
 # --- CUDA imports -----------------------------------------------------------
 
 cimport cuda.bindings.cyruntime
-cimport cuda.bindings.cydriver 
+cimport cuda.bindings.cydriver
 from cuda.bindings.cydriver cimport CUresult
 from cuda.bindings.cyruntime cimport cudaError_t
 
@@ -95,10 +96,15 @@ ctypedef fused SearchQuery:
 
 # ---
 
-cdef size_t MAX_DEVICES = 16
+cdef extern from *:
+    """
+    #define PYHMMER_COMPILE_TIME_MAX_GPUS 16
+    """
+    const size_t PYHMMER_COMPILE_TIME_MAX_GPUS
+
 cdef size_t HMMER_TARGET_LIMIT = 100000
-cdef size_t INITIAL_SEQLEN_ALLOC_SIZE = 360 
-cdef size_t INITIAL_DEV_OPROFILE_SIZE = 1024 * 1024 
+cdef size_t INITIAL_SEQLEN_ALLOC_SIZE = 360
+cdef size_t INITIAL_DEV_OPROFILE_SIZE = 1024 * 1024
 
 # ---
 
@@ -313,6 +319,41 @@ cdef class CUDAPipeline(Pipeline):
         raise NotImplementedError("CUDAPipeline.scan_Seq")
 
 
+cdef class CUDADigitalSequenceBlock(DigitalSequenceBlock):
+    cdef cudaSeqData_t* _cuseqs
+
+    def __init__(self, Alphabet alphabet not None, object iterable = (), *, devices=[0]):
+        super().__init__(alphabet, iterable)
+
+        cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
+        cdef int ndev = len(devices)
+        cdef size_t tlen = self.total_length()
+
+        if ndev >= PYHMMER_COMPILE_TIME_MAX_GPUS:
+            raise ValueError(f"too many devices requested (max {PYHMMER_COMPILE_TIME_MAX_GPUS!r})")
+        for i, d in enumerate(devices):
+            devs[i] = d
+
+        # allocate CUDA buffer
+        self._cuseqs = libcuhmm.cu_hpc_utils.getCudaSeqbuf(
+            ndev,
+            devs,
+            self._length,
+            (tlen + (self._length - 1)) / self._length,
+        )
+        if self._cuseqs is NULL:
+            raise AllocationError("cudaSeqData_t", sizeof(cudaSeqData_t))
+
+        # serialize sequences into CUDA buffer
+        with nogil:
+            libcuhmm.cu_hpc_utils.seq_buffer_concat(
+                self._length,
+                tlen,
+                self._refs,
+                self._cuseqs
+            )
+
+
 cdef class CUDASlotPool:
 
     cdef slotPool_t* _pool
@@ -327,7 +368,7 @@ cdef class CUDASlotPool:
         nstream=6,
         seq_buffer_len=20000,
     ):
-        cdef int[16] devs
+        cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
         cdef int navail = 0
         cdef int ndev   = 0
 
@@ -348,7 +389,7 @@ cdef class CUDASlotPool:
             ndev,
             devs,
             nstream,
-            seq_buffer_len, 
+            seq_buffer_len,
             INITIAL_SEQLEN_ALLOC_SIZE,
             INITIAL_DEV_OPROFILE_SIZE,
         )
@@ -357,7 +398,7 @@ cdef class CUDASlotPool:
 
     def __dealloc__(self):
         libcuhmm.cu_slot.slotPoolDestroy(self._pool)
-        self._pool = NULL    
+        self._pool = NULL
 
 
 
@@ -633,13 +674,13 @@ cdef int _seq_buffer_convert(ESL_SQ **seqs, int nseq, size_t totlen, cudaSeqData
 
 
 def run(
-    HMM hmm, 
-    DigitalSequenceBlock sequences, 
+    HMM hmm,
+    DigitalSequenceBlock sequences,
     CUDASlotPool pool,
-    *, 
-    int ndev=1, 
-    int nstream=6, 
-    size_t seq_buffer_len=20000, 
+    *,
+    int ndev=1,
+    int nstream=6,
+    size_t seq_buffer_len=20000,
     size_t hmm_buffer_len=1
 ):
     assert isinstance(hmm, HMM)
