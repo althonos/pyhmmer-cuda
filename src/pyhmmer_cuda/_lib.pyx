@@ -406,11 +406,235 @@ cdef class CUDASlotPool:
 
 cdef extern from * nogil:
     r"""
+
+    #define DYN_LOAD_BAL_MIN_BUF_SIZE (1)
+    
+    #define CHECK_CUDA(call) {                                                   \
+        cudaError_t err = call;                                                    \
+        if( cudaSuccess != err) {                                                \
+            fprintf(stderr, "Cuda error in file '%s' in line %i : %s.\n",        \
+                    __FILE__, __LINE__, cudaGetErrorString( err) );              \
+            exit(EXIT_FAILURE);                                                  \
+        }}
+
+
     int g_work_counter;
     int g_do_proc_work;
     int g_do_proc_cpu_work;
+    int g_do_proc_cpu_work_final;
 
-    static int _process_seqs(slotInfo_t *sinfo,
+    extern "C" {
+        extern int  p7_PipelineTail(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg,
+                                const ESL_SQ *sq, const ESL_SQ *ntsq,
+                                P7_TOPHITS *hitlist, float fwdsc);
+    }
+
+    static int finishSeqCpu(int nseq,
+                        ESL_SQ **seqs_compact,
+                        float *fwdPassScr,
+                        unsigned char *bckHasOwnScale,
+                        long long *xmxOff,
+                        float *fwdXmxBuf,
+                        float *bckXmxBuf,
+                        hmmBuffer_t *hmm,
+                        void *outinfo) {
+
+        //PUSH_RANGE(__func__, NVTX_BLUE);
+        if (nseq) {
+
+                P7_OPROFILE *om  = NULL;
+                P7_BG       *bg  = NULL;
+                P7_PIPELINE *pli = NULL;
+                P7_TOPHITS  *th  = NULL;
+
+                // private profile, background model, pipeline and hit list for this task
+                //om  = p7_oprofile_Copy(hmm->om);
+                //bg  = p7_bg_Create(hmm->bg->abc);
+                //pli = p7_pipeline_Create(NULL, om->M, 100, FALSE, p7_SEARCH_SEQS);
+                //th  = p7_tophits_Create();
+                om = hmm->om;
+                bg = hmm->bg;
+                pli = hmm->pli;
+                th = hmm->th;
+
+                // Every work unit must judge candidate hits against the same search
+                // space. At the default Z_setby == p7_ZSETBY_NTARGETS, p7_pli_NewSeq()
+                // keeps resetting pli->Z to this unit's *running* sequence count, so
+                // p7_pli_TargetReportable() depends on how the dynamic load balancer
+                // happened to split the buffer. That varies run to run, so the set of
+                // hits created (including ones later rejected) varies too -- and
+                // p7_tophits_Targets() sizes its columns from the whole list, so the
+                // output reflows. Merging is unaffected: the master pipeline keeps
+                // Z_setby == p7_ZSETBY_NTARGETS and still accumulates the true total.
+                //if (outinfo->nseq_db > 0) {
+                //        pli->Z       = (double) outinfo->nseq_db;
+                //        pli->Z_setby = p7_ZSETBY_OPTION;   /* stops p7_pli_NewSeq overwriting Z */
+                //}
+
+                if (!pli->do_biasfilter) {
+                    std::string err = "%s:%d: Pipeline path without Bias filter not yet implmenented in GPU!\n";
+                    p7_Fail(err.data(), __FILE__, __LINE__);
+                }
+                if (pli->mode == p7_SCAN_MODELS) {
+                    std::string err = "%s:%d: SCAN MODEL pipeline path not yet implmenented in GPU!\n";
+                    p7_Fail(err.data(), __FILE__, __LINE__);
+                }
+
+                p7_pli_NewModel(pli, om, bg);
+
+                //t = Wtime();
+                for(int i = 0; i < nseq; i++) {
+                        // if there is a free thread give it
+                        // the first half of the current workload
+
+                        //printf("[%d], %s: g_work_counter: %d\n", omp_get_thread_num(), __FILE__, g_work_counter);
+
+                        int work_cnt;
+
+                        #pragma omp atomic read relaxed
+                        work_cnt = g_work_counter;
+
+                        //if (work_cnt <= outinfo->num_threads && i < nseq-DYN_LOAD_BAL_MIN_BUF_SIZE) {
+                        // if (work_cnt <= 6 && i < nseq-DYN_LOAD_BAL_MIN_BUF_SIZE) {
+                        // if (0) {
+                        if (0) {
+
+                                //printf("[%d]: splitting current workload of %d seqs!\n", omp_get_thread_num(), nseq);
+
+                                #pragma omp atomic update relaxed
+                                g_work_counter++;
+
+                                const int nsub = (nseq-i)/2;
+
+                                ESL_SQ **seqs_compact_sub = (ESL_SQ **)malloc(sizeof(*seqs_compact_sub)*nsub);
+                                float *fwdPassScr_sub = (float *)malloc(sizeof(*fwdPassScr_sub)*nsub);
+                                unsigned char *bckHasOwnScale_sub = (unsigned char *)malloc(sizeof(*bckHasOwnScale_sub)*nsub);
+
+                                memcpy(seqs_compact_sub, seqs_compact+i, sizeof(*seqs_compact_sub)*nsub);
+                                memcpy(fwdPassScr_sub, fwdPassScr+i, sizeof(*fwdPassScr_sub)*nsub);
+                                memcpy(bckHasOwnScale_sub, bckHasOwnScale+i, sizeof(*bckHasOwnScale_sub)*nsub);
+
+                                long long *xmxOff_sub = (long long *)malloc(sizeof(*xmxOff_sub)*(nsub+1));
+
+                                for(int j = 0; j < nsub; j++) {
+                                        xmxOff_sub[j] = xmxOff[i+j] - xmxOff[i];
+                                }
+                                xmxOff_sub[nsub] = xmxOff[i+nsub] - xmxOff[i];
+
+                                const long long xoff = xmxOff[i];
+                                const long long xlen = xmxOff[i+nsub] - xoff;
+
+                                float *fwdXmxBuf_sub = (float *)malloc(sizeof(*fwdXmxBuf)*xlen);
+                                float *bckXmxBuf_sub = (float *)malloc(sizeof(*bckXmxBuf)*xlen);
+
+                                memcpy(fwdXmxBuf_sub, fwdXmxBuf+xoff, sizeof(*fwdXmxBuf_sub)*xlen);
+                                memcpy(bckXmxBuf_sub, bckXmxBuf+xoff, sizeof(*bckXmxBuf_sub)*xlen);
+
+                                //#pragma omp task affinity(fwdXmxBuf_sub[0])
+                                finishSeqCpu(nsub,
+                                             seqs_compact_sub,
+                                             fwdPassScr_sub,
+                                             bckHasOwnScale_sub,
+                                             xmxOff_sub,
+                                             fwdXmxBuf_sub,
+                                             bckXmxBuf_sub,
+                                             hmm,
+                                             outinfo);
+
+                                i += nsub;
+                        }
+
+                        const float fwdsc = fwdPassScr[i];
+
+                        // this accumulates pli->nseqs and pli->nres
+                        // only for the passed sequences and they are
+                        // overwritten after the loop with the correct value
+                        // but I'll keep it here because if also sets:
+                        //
+                        // if (pli->Z_setby == p7_ZSETBY_NTARGETS && pli->mode == p7_SEARCH_SEQS) pli->Z = pli->nseqs;
+                        //
+                        p7_pli_NewSeq(pli, seqs_compact[i]);
+                        p7_bg_SetLength(bg, seqs_compact[i]->n);
+                        p7_oprofile_ReconfigLength(om, seqs_compact[i]->n);
+
+                        // copy into p7 structures:
+                        //   * fwd xmx buffer
+                        //   * bck xmx buffer
+                        //   * hasOwnScale
+
+                        const long long xoff = xmxOff[i];
+                        const long long xlen = xmxOff[i+1] - xoff;
+
+                        p7_omx_GrowTo(pli->oxf, om->M, 0, seqs_compact[i]->n);
+                        p7_omx_GrowTo(pli->oxb, om->M, 0, seqs_compact[i]->n);
+
+                        if (xlen != (seqs_compact[i]->n+1)*6) {
+                                std::string c = "%s:%d: error, returned xmx cuda buffer has wrong size for sequence %d/%d  with length %ld, should be %ld instead of %lld\n";
+                                p7_Fail(c.data(), __FILE__, __LINE__, i, nseq, seqs_compact[i]->n, (seqs_compact[i]->n+1)*6, xlen);
+                        }
+
+                        memcpy(pli->oxf->xmx, fwdXmxBuf+xoff, sizeof(*pli->oxf->xmx)*xlen);
+                        memcpy(pli->oxb->xmx, bckXmxBuf+xoff, sizeof(*pli->oxb->xmx)*xlen);
+
+                        pli->oxf->M = om->M;
+                        pli->oxf->L = seqs_compact[i]->n;
+                        pli->oxf->has_own_scales = TRUE; // shouln't be necessary
+
+                        pli->oxb->M = om->M;
+                        pli->oxb->L = seqs_compact[i]->n;
+                        pli->oxb->has_own_scales = bckHasOwnScale[i] ? TRUE : FALSE;
+
+                        p7_PipelineTail(pli, om, bg, seqs_compact[i], NULL, th, fwdsc);
+
+                        p7_pipeline_Reuse(pli);
+                }
+                //t = Wtime()-t;
+                //printf("time to finish processing of %lld seqs on host: %lf secs, model size: %d\n", npass, t, hmm->om->M); fflush(stdout);
+#if 0
+                // Set in process_seqs()
+
+                // the total number of sequences and residues
+                // processed by a pipeline are accumulated in
+                // in the pli structure by p7_pli_NewSeq();
+                // in the CPU code this function is called
+                // for every sequence while in the GPU path
+                // it is called (above) only for those sequences
+                // that pass Forward thus we need to set their values
+                // here after the processing loop using the total
+                // number of sequences processed in this buffer
+                // and their total length
+                pli->nseqs = nseq;
+                pli->nres  = cuseqs->seqOff_m[nseq];
+#endif
+                // fold this task's hits and pipeline statistics into the model's shared ones
+                // per-model lock
+                //omp_set_lock(&hmm->merge_lock);
+                //p7_tophits_Merge(hmm->th, th);
+                //omp_unset_lock(&hmm->merge_lock);
+
+                //p7_oprofile_Destroy(om);
+                //p7_bg_Destroy(bg);
+                //p7_pipeline_Destroy(pli);
+                //p7_tophits_Destroy(th);
+
+                free(seqs_compact);
+                free(fwdPassScr);
+                free(bckHasOwnScale);
+                free(xmxOff);
+                free(fwdXmxBuf);
+                free(bckXmxBuf);
+        }
+        //POP_RANGE;
+
+        #pragma omp atomic update relaxed
+        g_work_counter--;
+
+        return eslOK;
+    }
+
+    static int _process_seqs(
+                        int node,
+                        slotPool_t *pool,
                         cudaSeqData_t *cuseqs,
                         oprofile_t *cuOP_h,
                         hmmBuffer_t *hmm,
@@ -418,16 +642,12 @@ cdef extern from * nogil:
                         ESL_SQ **seqs,
                         void *outinfo) {
 
-#define CHECK_CUDA(call) {                                                   \
-    cudaError_t err = call;                                                    \
-    if( cudaSuccess != err) {                                                \
-        fprintf(stderr, "Cuda error in file '%s' in line %i : %s.\n",        \
-                __FILE__, __LINE__, cudaGetErrorString( err) );              \
-        exit(EXIT_FAILURE);                                                  \
-    }}
-
         // PUSH_RANGE(__func__, NVTX_GREEN);
         if (nseq) {
+                slotInfo_t* sinfo;
+                
+                while ((sinfo = slotGet(node, pool)) == NULL)
+                    usleep(10000);
 
                 int dev = sinfo->dev;
                 cuFilterCtx_t *ctx = sinfo->ctx;
@@ -450,12 +670,12 @@ cdef extern from * nogil:
                 //double F1 = ((go && esl_opt_IsOn(go, "--F1")) ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F1")) : 0.02);
                 //double F2 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F2")) : 1e-3);
                 //double F3 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F3")) : 1e-5);
-                double F1 = 0.02;
-                double F2 = 1e-3;
-                double F3 = 1e-5;
+                double F1 = hmm->pli->F1;
+                double F2 = hmm->pli->F2;
+                double F3 = hmm->pli->F3;
 
-                printf("F1: %lf, F2: %lf, F3: %lf\n", F1, F2, F3);
-#if 1
+                //printf("F1: %lf, F2: %lf, F3: %lf\n", F1, F2, F3);
+#if 0
                 // wait for sequence buffer prefetch;
                 // this is not strictly necessary as if a transfer hasn't
                 // concluded the final parts will be fetched from host mem
@@ -477,7 +697,7 @@ cdef extern from * nogil:
 
                 // t = Wtime()-t;
                 // printf("time to process %lld seqs in device: %lf secs, model size: %d\n", nseq, t, hmm->om->M); fflush(stdout);
-#if 1
+#if 0
                 printf("%lld seqs passed MSV filter\n", ctx->msvPassNum_h[0]);
                 printf("%lld seqs passed Bias filter\n", ctx->biasPassNum_h[0]);
                 printf("%lld seqs passed Viterbi filter\n", ctx->vitPassNum_h[0]);
@@ -520,7 +740,7 @@ cdef extern from * nogil:
 
                         size_t xmx_sz = sizeof(*sinfo->fwdXmxBuf_h)*xmxBufLen;
                         if (xmx_sz > sinfo->xmxBuf_alloc) {
-#if 1
+#if 0
                                 printf("[%d], %s: reallc'ing sinfo->[fwd|bck]XmxBuf_h from size %zu to %zu\n",
                                         omp_get_thread_num(), __func__, sinfo->xmxBuf_alloc, xmx_sz);
 #endif
@@ -576,18 +796,21 @@ cdef extern from * nogil:
                         #pragma omp atomic update relaxed
                         g_work_counter++;
 
-                        #pragma omp task affinity(fwdXmxBuf[0])
-                        printf("TODO: finishSeqCpu\n");
-                        /*finishSeqCpu(npass,
-                                     seqs_compact,
-                                     fwdPassScr,
-                                     bckHasOwnScale,
-                                     xmxOff,
-                                     fwdXmxBuf,
-                                     bckXmxBuf,
-                                     hmm,
-                                     outinfo);
-                        */
+                        slotPut(sinfo, pool);
+
+                        //#pragma omp task affinity(fwdXmxBuf[0])
+                        if(g_do_proc_cpu_work_final)
+                            finishSeqCpu(npass,
+                                        seqs_compact,
+                                        fwdPassScr,
+                                        bckHasOwnScale,
+                                        xmxOff,
+                                        fwdXmxBuf,
+                                        bckXmxBuf,
+                                        hmm,
+                                        outinfo);
+                } else {
+                    slotPut(sinfo, pool);
                 } // if (npass)
 
                 /*
@@ -636,9 +859,12 @@ cdef extern from * nogil:
     """
     int g_do_proc_work
     int g_do_proc_cpu_work
+    int g_do_proc_cpu_work_final
 
     int _process_seqs(
-        slotInfo_t *sinfo,
+        # slotInfo_t *sinfo,
+        int node,
+        slotPool_t *cupool,
         cudaSeqData_t *cuseqs,
         oprofile_t *cuOP_h,
         hmmBuffer_t *hmm,
@@ -672,10 +898,10 @@ cdef int _seq_buffer_convert(ESL_SQ **seqs, int nseq, size_t totlen, cudaSeqData
     libcuhmm.cu_hpc_utils.seq_buffer_concat(nseq, totlen, seqs, cuseqs)
     return 0
 
-
+# WIP
 def run(
     HMM hmm,
-    DigitalSequenceBlock sequences,
+    CUDADigitalSequenceBlock sequences,
     CUDASlotPool pool,
     *,
     int ndev=1,
@@ -692,7 +918,7 @@ def run(
     node = 0
 
     cdef slotPool_t*    cupool = pool._pool
-    cdef cudaSeqData_t* cuseqs = NULL
+    cdef cudaSeqData_t* cuseqs = sequences._cuseqs
     cdef cudaHmmData_t* cuhmms = NULL
 
     cdef Background   bg   = Background(hmm.alphabet)
@@ -709,34 +935,33 @@ def run(
     libhmmer.p7_pipeline.p7_pli_NewModel(hmmbuf.pli, hmmbuf.om, hmmbuf.bg)
     openmp.omp_init_lock(&hmmbuf.merge_lock)
 
-    print("Initializing profile")
+    # print("Initializing profile")
     libcuhmm.oprofile.optProfileInit(devs[0])
 
     try:
         with nogil:
-            printf("Creating buffers\n")
-            cuseqs = libcuhmm.cu_hpc_utils.getCudaSeqbuf(ndev, devs, seq_buffer_len, INITIAL_SEQLEN_ALLOC_SIZE)
-            assert cuseqs
+            # printf("Creating buffers\n")
             cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(hmm_buffer_len)
             assert cuhmms
 
-            printf("first model buffer\n")
-            # hstatus = get_hmm_buffer(hmm_stream, hmm_buffer_len, &nhmm_curr, hmms_curr, cuhmms_curr, &outinfo);
+            # printf("first model buffer\n")
             _hmm_buffer_convert_single(om, cuhmms)
 
-            printf("first sequence buffer\n")
+            # printf("first sequence buffer\n")
             # sstatus = get_seq_buffer(sortseq, seq_stream, seq_buffer_len, &nseq_curr, seqs_curr, cuseqs_curr);
-            _seq_buffer_convert(sequences._refs, sequences._length, tlen, cuseqs)
+            # _seq_buffer_convert(sequences._refs, sequences._length, tlen, cuseqs)
 
             # nslot = pool.total_slots
             # hmm_x_slot = (nhmm + (nslot - 1)) / nslot
             # hmm_counter = 0
 
             # node = 0
-            sinfo = libcuhmm.cu_slot.slotGet(node, cupool)
-            printf("process_seqs\n")
+            # sinfo = libcuhmm.cu_slot.slotGet(node, cupool)
+            # printf("process_seqs\n")
             _process_seqs(
-                sinfo,
+                # sinfo,
+                node,
+                cupool,
                 cuseqs,
                 cuhmms.cuOP_h,
                 &hmmbuf,
@@ -744,12 +969,16 @@ def run(
                 sequences._refs,
                 NULL, #outinfo,
             )
-            libcuhmm.cu_slot.slotPut(sinfo, cupool)
+            # libcuhmm.cu_slot.slotPut(sinfo, cupool)
 
     finally:
         libcuhmm.cu_hpc_utils.destroyCudaHmmbuf(cuhmms)
-        libcuhmm.cu_hpc_utils.destroyCudaSeqbuf(cuseqs)
+        # libcuhmm.cu_hpc_utils.destroyCudaSeqbuf(cuseqs)
 
+    # threshold hits
+    th._sort_by_key()
+    th._threshold(pli)
+    return th
 
 # --- Initialization code ----------------------------------------------------
 
@@ -759,3 +988,4 @@ p7_FLogsumInit()
 g_work_counter = 0
 g_do_proc_work = 1
 g_do_proc_cpu_work = 1
+g_do_proc_cpu_work_final = 1
