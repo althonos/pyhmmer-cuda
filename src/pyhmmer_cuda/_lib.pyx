@@ -134,14 +134,6 @@ cdef class CUDAPipeline(Pipeline):
         **kwargs,
     ):
         super().__init__(alphabet, background, **kwargs)
-
-        # self.ndev = len(devices)
-        # if self.ndev < 1:
-        #     raise ValueError(f"no CUDA device requested")
-        # if self.ndev >= PYHMMER_COMPILE_TIME_MAX_GPUS:
-        #     raise ValueError(f"too many CUDA devices requested (max {PYHMMER_COMPILE_TIME_MAX_GPUS!r})")
-        # for i, d in enumerate(devices):
-        #     self.devices[i] = d
         
         self.slot = slot
         self._cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(1)
@@ -156,27 +148,15 @@ cdef class CUDAPipeline(Pipeline):
     cdef P7_OPROFILE* _get_om_from_query(self, SearchQuery query) except NULL:
         assert self._pli != NULL
 
-        # cdef P7_PROFILE *gm = libhmmer.p7_profile.p7_profile_Create(hmm._hmm.M, hmm._hmm.abc)
-        # hmmbuf.bg = libhmmer.p7_bg.p7_bg_Create(hmm._hmm.abc)
-        # hmmbuf.om = libhmmer.impl.p7_oprofile.p7_oprofile_Create(hmm._hmm.M, hmm._hmm.abc)
-        # libhmmer.modelconfig.p7_ProfileConfig(hmm._hmm, hmmbuf.bg, gm, 10, libhmmer.p7_LOCAL)
-        # libhmmer.impl.p7_oprofile.p7_oprofile_Convert(gm, hmmbuf.om)
-        # hmmbuf.th  = libhmmer.p7_tophits.p7_tophits_Create()
-        # hmmbuf.pli = libhmmer.p7_pipeline.p7_pipeline_Create(NULL, 1, 1, False, libhmmer.p7_pipeline.p7_pipemodes_e.p7_SEARCH_SEQS)
-        # libhmmer.p7_pipeline.p7_pli_NewModel(hmmbuf.pli, hmmbuf.om, hmmbuf.bg)
-
         if SearchQuery is OptimizedProfile:
             return (<OptimizedProfile> query)._om
 
         if SearchQuery is HMM:
             # reallocate the profile if it is too small, otherwise just clear it
-            if self.profile._gm.allocM < query.M:
-                libhmmer.p7_profile.p7_profile_Destroy(self.profile._gm)
-                self.profile._gm = libhmmer.p7_profile.p7_profile_Create(query.M, self.alphabet._abc)
-                if self.profile._gm == NULL:
-                    raise AllocationError("P7_PROFILE", sizeof(P7_OPROFILE))
-            else:
-                self.profile.clear()
+            libhmmer.p7_profile.p7_profile_Destroy(self.profile._gm)
+            self.profile._gm = libhmmer.p7_profile.p7_profile_Create(query.M, self.alphabet._abc)
+            if self.profile._gm == NULL:
+                raise AllocationError("P7_PROFILE", sizeof(P7_OPROFILE))
             # configure the profile from the query HMM
             self.profile.configure(<HMM> query, self.background, 10)
             # use the local profile as a query
@@ -184,11 +164,10 @@ cdef class CUDAPipeline(Pipeline):
 
         if SearchQuery is Profile:
             # reallocate the optimized profile if it is too small
-            if self.opt._om.allocM < query.M:
-                libhmmer.impl.p7_oprofile.p7_oprofile_Destroy(self.opt._om)
-                self.opt._om = libhmmer.impl.p7_oprofile.p7_oprofile_Create(query.M, self.alphabet._abc)
-                if self.opt._om == NULL:
-                    raise AllocationError("P7_OPROFILE", sizeof(P7_OPROFILE))
+            libhmmer.impl.p7_oprofile.p7_oprofile_Destroy(self.opt._om)
+            self.opt._om = libhmmer.impl.p7_oprofile.p7_oprofile_Create(query.M, self.alphabet._abc)
+            if self.opt._om == NULL:
+                raise AllocationError("P7_OPROFILE", sizeof(P7_OPROFILE))
             # convert the profile to an optimized one
             self.opt.convert(self.profile)
             # use the temporary optimized profile
@@ -202,11 +181,6 @@ cdef class CUDAPipeline(Pipeline):
 
     cpdef list arguments(self):
         raise NotImplementedError("CUDAPipeline.arguments")
-
-    # cpdef void clear(self):
-    #     """Reset the pipeline to its default state.
-    #     """
-    #     super().clear()
 
     cpdef TopHits search_hmm(
         self,
