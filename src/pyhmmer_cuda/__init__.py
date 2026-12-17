@@ -7,7 +7,8 @@
 from pyhmmer import errors, easel, plan7
 from cuda.bindings import cyruntime
 
-from . import _lib as cuda
+from . import cuda
+from . import hmmer
 
 del errors
 del easel
