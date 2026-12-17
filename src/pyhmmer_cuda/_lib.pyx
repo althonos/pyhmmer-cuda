@@ -129,7 +129,7 @@ cdef class CUDAPipeline(Pipeline):
         Alphabet alphabet,
         Background background = None,
         *,
-        CUDASlot slot,
+        CUDASlot slot not None,
         # devices=[0],
         **kwargs,
     ):
@@ -203,10 +203,10 @@ cdef class CUDAPipeline(Pipeline):
     cpdef list arguments(self):
         raise NotImplementedError("CUDAPipeline.arguments")
 
-    cpdef void clear(self):
-        """Reset the pipeline to its default state.
-        """
-        super().clear()
+    # cpdef void clear(self):
+    #     """Reset the pipeline to its default state.
+    #     """
+    #     super().clear()
 
     cpdef TopHits search_hmm(
         self,
@@ -402,7 +402,7 @@ cdef class CUDASlot:
     cdef readonly CUDASlotPool pool
 
     def __enter__(self):
-        pass
+        return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
@@ -458,6 +458,7 @@ cdef class CUDASlotPool:
     cpdef CUDASlot get(self, int node = 0):
         cdef CUDASlot slot = CUDASlot.__new__(CUDASlot)
         slot._slot = libcuhmm.cu_slot.slotGet(node, self._pool)
+        assert slot._slot
         slot.pool = self
         return slot
 
@@ -502,7 +503,6 @@ cdef extern from * nogil:
                         float *bckXmxBuf,
                         hmmBuffer_t *hmm,
                         void *outinfo) {
-        printf("finishSeqCpu\n");
 
         //PUSH_RANGE(__func__, NVTX_BLUE);
         if (nseq) {
@@ -650,7 +650,7 @@ cdef extern from * nogil:
                         p7_pipeline_Reuse(pli);
                 }
                 t = Wtime()-t;
-                printf("time to finish processing of %lld seqs on host: %lf secs, model size: %d\n", nseq, t, hmm->om->M); fflush(stdout);
+                // printf("time to finish processing of %lld seqs on host: %lf secs, model size: %d\n", nseq, t, hmm->om->M); fflush(stdout);
 
                 // fold this task's hits and pipeline statistics into the model's shared ones
                 // per-model lock
@@ -699,9 +699,9 @@ cdef extern from * nogil:
                 CHECK_CUDA(cudaSetDevice(dev));
 
                 optProfileHostToDev(dev, cuOP_h, sinfo->cuOP_d, stream);
-                printf("total profile memory on device: %i\n", sinfo->cuOP_d->totalMem_sz);
+                //printf("total profile memory on device: %i\n", sinfo->cuOP_d->totalMem_sz);
 
-                printf("%d: launching kernel on GPU %d!\n", omp_get_thread_num(), dev);
+                //printf("%d: launching kernel on GPU %d!\n", omp_get_thread_num(), dev);
 
                 // H2D copy of profile data
                 // for now, at read time, each  profile
@@ -714,7 +714,7 @@ cdef extern from * nogil:
                 double F1 = hmm->pli->F1;
                 double F2 = hmm->pli->F2;
                 double F3 = hmm->pli->F3;
-                printf("F1: %lf, F2: %lf, F3: %lf\n", F1, F2, F3);
+                //printf("F1: %lf, F2: %lf, F3: %lf\n", F1, F2, F3);
 
                 // wait for sequence buffer prefetch;
                 // this is not strictly necessary as if a transfer hasn't
@@ -736,12 +736,12 @@ cdef extern from * nogil:
                 cuBckFilter( ctx, sinfo->cuOP_d,           cuseqs->seqOff_m, cuseqs->seqBuf_m, stream);
 
                 t = Wtime()-t;
-                printf("time to process %lld seqs in device: %lf secs, model size: %d\n", nseq, t, hmm->om->M); fflush(stdout);
+                //printf("time to process %lld seqs in device: %lf secs, model size: %d\n", nseq, t, hmm->om->M); fflush(stdout);
 
-                printf("%lld seqs passed MSV filter\n", ctx->msvPassNum_h[0]);
-                printf("%lld seqs passed Bias filter\n", ctx->biasPassNum_h[0]);
-                printf("%lld seqs passed Viterbi filter\n", ctx->vitPassNum_h[0]);
-                printf("%lld seqs passed Forward filter\n", ctx->fwdPassNum_h[0]);
+                //printf("%lld seqs passed MSV filter\n", ctx->msvPassNum_h[0]);
+                //printf("%lld seqs passed Bias filter\n", ctx->biasPassNum_h[0]);
+                //printf("%lld seqs passed Viterbi filter\n", ctx->vitPassNum_h[0]);
+                //printf("%lld seqs passed Forward filter\n", ctx->fwdPassNum_h[0]);
 
                 long long npass = ctx->fwdPassNum_h[0];
 
