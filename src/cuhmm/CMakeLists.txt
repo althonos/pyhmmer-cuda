@@ -123,7 +123,7 @@ target_link_libraries(libcuhmm PUBLIC ${PyHMMER_LIBRARIES})
 # Setup build for CUDA using separable compilation for the various kernels
 target_include_directories(libcuhmm PUBLIC ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 set_target_properties(libcuhmm PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-target_compile_definitions(libcuhmm PUBLIC USE_S16X2_VERSION)
+set_target_properties(libcuhmm PROPERTIES CUDA_ARCHITECTURES "75")
 target_link_libraries(libcuhmm PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(libcuhmm PRIVATE CUDA::nvml CUDA::cudart)
 
