@@ -118,8 +118,8 @@ cdef class CUDAPipeline(Pipeline):
     # cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
     # cdef int ndev
 
-    M_HINT = 100         # default model size
-    L_HINT = 100         # default sequence size
+    M_HINT = 1         # default model size
+    L_HINT = 1         # default sequence size
 
     def __cinit__(self):
         self._cuhmms = NULL
@@ -153,8 +153,17 @@ cdef class CUDAPipeline(Pipeline):
 
     # --- Utils --------------------------------------------------------------
 
-    cdef P7_OPROFILE* _get_om_from_query(self, SearchQuery query, int L = L_HINT) except NULL:
+    cdef P7_OPROFILE* _get_om_from_query(self, SearchQuery query) except NULL:
         assert self._pli != NULL
+
+        # cdef P7_PROFILE *gm = libhmmer.p7_profile.p7_profile_Create(hmm._hmm.M, hmm._hmm.abc)
+        # hmmbuf.bg = libhmmer.p7_bg.p7_bg_Create(hmm._hmm.abc)
+        # hmmbuf.om = libhmmer.impl.p7_oprofile.p7_oprofile_Create(hmm._hmm.M, hmm._hmm.abc)
+        # libhmmer.modelconfig.p7_ProfileConfig(hmm._hmm, hmmbuf.bg, gm, 10, libhmmer.p7_LOCAL)
+        # libhmmer.impl.p7_oprofile.p7_oprofile_Convert(gm, hmmbuf.om)
+        # hmmbuf.th  = libhmmer.p7_tophits.p7_tophits_Create()
+        # hmmbuf.pli = libhmmer.p7_pipeline.p7_pipeline_Create(NULL, 1, 1, False, libhmmer.p7_pipeline.p7_pipemodes_e.p7_SEARCH_SEQS)
+        # libhmmer.p7_pipeline.p7_pli_NewModel(hmmbuf.pli, hmmbuf.om, hmmbuf.bg)
 
         if SearchQuery is OptimizedProfile:
             return (<OptimizedProfile> query)._om
@@ -169,9 +178,9 @@ cdef class CUDAPipeline(Pipeline):
             else:
                 self.profile.clear()
             # configure the profile from the query HMM
-            self.profile.configure(<HMM> query, self.background, L)
+            self.profile.configure(<HMM> query, self.background, 10)
             # use the local profile as a query
-            return self._get_om_from_query[Profile](self.profile, L=L)
+            return self._get_om_from_query[Profile](self.profile)
 
         if SearchQuery is Profile:
             # reallocate the optimized profile if it is too small
@@ -225,31 +234,25 @@ cdef class CUDAPipeline(Pipeline):
             raise AlphabetMismatch(self.alphabet, query.alphabet)
         if not self.alphabet._eq(sequences.alphabet):
             raise AlphabetMismatch(self.alphabet, sequences.alphabet)
-        # get a length estimate for profile configuration
+        # get sequences fit the HMMER target limit
         if SearchTargets is CUDADigitalSequenceBlock:
-            L = self.L_HINT if not sequences else sequences._refs[0].L
             if sequences and len(sequences.largest()) > HMMER_TARGET_LIMIT:
                raise ValueError(f"sequence length over comparison pipeline limit ({HMMER_TARGET_LIMIT})")
-        else:
-            L = self.L_HINT
 
         # --- HMM buffer preparation -----------------------------------------
 
         # get the optimized profile from the query
         if SearchQuery is HMM:
-            om = self._get_om_from_query[HMM](query, L=L)
+            om = self._get_om_from_query[HMM](query)
         elif SearchQuery is Profile:
-            om = self._get_om_from_query[Profile](query, L=L)
+            om = self._get_om_from_query[Profile](query)
         elif SearchQuery is OptimizedProfile:
-            om = self._get_om_from_query[OptimizedProfile](query, L=L)
+            om = self._get_om_from_query[OptimizedProfile](query)
 
         # prepare rest
-        # hmmbuf.bg  = self.background._bg
-        # hmmbuf.pli = self._pli
-        # hmmbuf.th  = hits._th
-        hmmbuf.om = libhmmer.impl.p7_oprofile.p7_oprofile_Copy(om)
-        hmmbuf.bg = libhmmer.p7_bg.p7_bg_Create(om.abc)
-        hmmbuf.pli = libhmmer.p7_pipeline.p7_pipeline_Create(NULL, om.M, 100, False, libhmmer.p7_pipeline.p7_pipemodes_e.p7_SEARCH_SEQS)
+        hmmbuf.om = om
+        hmmbuf.bg = self.background._bg
+        hmmbuf.pli = self._pli
         hmmbuf.th = hits._th
         openmp.omp_init_lock(&hmmbuf.merge_lock)
 
@@ -816,7 +819,7 @@ cdef extern from * nogil:
 
                         for(int j = 0; j < npass; j++) {
                                 seqs_compact[j] = seqs[sinfo->fwdPassInd_h[j]];
-                                printf("fwdPassInd_h[%i] = %i | fwdPassScr[%i] = %f\n", j, sinfo->fwdPassInd_h[j], j, fwdPassScr[j]);
+                                //printf("fwdPassInd_h[%i] = %i | fwdPassScr[%i] = %f\n", j, sinfo->fwdPassInd_h[j], j, fwdPassScr[j]);
                         }
 
                         const long long xlen = sinfo->xmxOff_h[npass];
@@ -974,6 +977,7 @@ def run(
     # print("Initializing profile")
 
     try:
+        libcuhmm.oprofile.optProfileInit(0)
         with nogil:
             # printf("Creating buffers\n")
             cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(hmm_buffer_len)
@@ -1023,4 +1027,3 @@ g_do_proc_work = 1
 g_do_proc_cpu_work = 1
 g_do_proc_cpu_work_final = 1
 
-libcuhmm.oprofile.optProfileInit(0)
