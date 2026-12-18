@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core >=0.11", "cython >=3.0", "pyhmmer ~=0.12.0", "cuda.bindings ~=13.0"]
+requires = ["scikit-build-core >=0.11", "cython >=3.0", "pyhmmer ~=0.12.0", "cuda-bindings ~=13.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -16,6 +16,8 @@ dependencies = [
 ]
 
 [tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.version = ">=3.24"
 build-dir = "build/{build_type}"
 editable.rebuild = true
 editable.verbose = true
@@ -27,6 +29,7 @@ sdist.exclude = [
 ]
 
 [tool.scikit-build.cmake.define]
+PYHMMER_CUDA_ARCHITECTURES = { env = "PYHMMER_CUDA_ARCHITECTURES", default = false }
 PYHMMER_CUDA_INSTALL_LIBS = { env = "PYHMMER_CUDA_INSTALL_LIBS", default = true }
 BUILD_SHARED_LIBS = { env = "BUILD_SHARED_LIBS", default = true }
 
