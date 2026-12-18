@@ -152,8 +152,8 @@ with version 38.0 of the [Pfam](https://pfam.xfam.org/) HMM library containing
 
 | *threads* | HMMER (CPU) | PyHMMER (CPU) | CU-HPC-HMMER (GPU) | PyHMMER-CUDA (GPU) |
 | --------- | ----------- | ------------- | ------------------ | ------------------ |
-|     1     | 909.2s      | 811.7s        |                    |                    |
-|     2     | 641.1s      | 473.1s        |                    |                    |
+|     1     | 909.2s      | 811.7s        |                    | 225.4s             |
+|     2     | 658.9s      | 473.1s        |                    | 131.9s             |
 |     6     | 763.1s      | 215.2s        | 79.1s              | 83.5s              |
 |    12     |             | 150.4s        | 69.2s              | 68.8s              |
 
