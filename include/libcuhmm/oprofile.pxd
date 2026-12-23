@@ -1,6 +1,6 @@
 
 from libhmmer.impl.p7_oprofile cimport P7_OPROFILE
-from cuda.bindings.runtime cimport cudaStream_t
+from cuda.bindings.cyruntime cimport cudaStream_t
 
 cdef extern from "impl_cuda/oprofile.h" nogil:
 

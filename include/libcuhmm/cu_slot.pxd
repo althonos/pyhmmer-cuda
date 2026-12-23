@@ -1,6 +1,7 @@
 from openmp cimport omp_lock_t
 
 from .oprofile cimport oprofile_t
+from .cuFilter cimport cuFilterCtx_t
 from cuda.bindings.cyruntime cimport cudaStream_t
 
 cdef extern from "impl_cuda/cu_slot.h" nogil:
@@ -9,12 +10,13 @@ cdef extern from "impl_cuda/cu_slot.h" nogil:
         int dev
         int numa_node
         cudaStream_t stream
-        # cuFilterCtx_t *ctx
-        oprofile_t *cuOp_d
+        cuFilterCtx_t *ctx
+        oprofile_t *cuOP_d
         long long int *xmxOff_h
         float     *fwdXmxBuf_h
         float     *bckXmxBuf_h
         size_t    xmxBuf_alloc
+        unsigned char* bckHasOwnScale_h
         long long int *fwdPassInd_h
         float     *fwdPassScr_h
 

@@ -23,6 +23,7 @@ cdef extern from *:
 cimport openmp
 from libc.stdlib cimport malloc, free
 from libc.stdio cimport printf
+from libc.string cimport memcpy
 from libcpp.semaphore cimport counting_semaphore
 
 cimport libeasel
@@ -33,6 +34,7 @@ cimport libhmmer.p7_tophits
 cimport libhmmer.impl.p7_oprofile
 cimport libhmmer.modelconfig
 from libeasel.sq cimport ESL_SQ
+from libeasel.getopts cimport ESL_GETOPTS
 from libhmmer.logsum cimport p7_FLogsumInit
 from libhmmer.p7_bg cimport P7_BG
 from libhmmer.p7_pipeline cimport P7_PIPELINE, p7_pipemodes_e, p7_zsetby_e, p7_strands_e, p7_complementarity_e
@@ -62,7 +64,7 @@ from pyhmmer.plan7 cimport (
 cimport cuda.bindings.cyruntime
 cimport cuda.bindings.cydriver
 from cuda.bindings.cydriver cimport CUresult
-from cuda.bindings.cyruntime cimport cudaError_t
+from cuda.bindings.cyruntime cimport cudaError_t, cudaStream_t, cudaMemcpyKind
 
 cimport libcuhmm.oprofile
 cimport libcuhmm.cu_slot
@@ -71,374 +73,15 @@ from libcuhmm.oprofile cimport oprofile_t
 from libcuhmm.cu_slot cimport slotPool_t, slotInfo_t
 from libcuhmm.cu_hpc_utils cimport cudaHmmData_t, cudaSeqData_t
 from libcuhmm.cu_hpc_globals cimport hmmBuffer_t
-
-# --- Python imports ---------------------------------------------------------
-
-import threading
-
-from pyhmmer.errors import (
-    AllocationError,
-    UnexpectedError,
-    AlphabetMismatch,
-    MissingCutoffs,
-    InvalidParameter,
-    InvalidHMM,
+from libcuhmm.cuFilter cimport cuFilterCtx_t
+from libcuhmm.impl_cuda cimport (
+    cuMSVFilter,
+    cuBiasFilter,
+    cuVitFilter,
+    cuFwdFilter,
+    cuBckFilter,
 )
 
-# --
-
-ctypedef fused SearchTargets:
-    SequenceFile
-    CUDADigitalSequenceBlock
-
-ctypedef fused SearchQuery:
-    HMM
-    Profile
-    OptimizedProfile
-
-# ---
-
-cdef extern from *:
-    """
-    #define PYHMMER_COMPILE_TIME_MAX_GPUS 16
-    """
-    const size_t PYHMMER_COMPILE_TIME_MAX_GPUS
-
-cdef size_t HMMER_TARGET_LIMIT = 100000
-cdef size_t INITIAL_SEQLEN_ALLOC_SIZE = 360
-cdef size_t INITIAL_DEV_OPROFILE_SIZE = 1024 * 1024
-
-# ---
-
-cdef class CUDAPipeline(Pipeline):
-    cdef cudaHmmData_t* _cuhmms
-    
-    cdef readonly CUDASlot slot
-    cdef slotInfo_t* sinfo
-    # cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
-    # cdef int ndev
-
-    M_HINT = 1         # default model size
-    L_HINT = 1         # default sequence size
-
-    def __cinit__(self):
-        self._cuhmms = NULL
-
-    def __init__(
-        self,
-        Alphabet alphabet,
-        Background background = None,
-        *,
-        CUDASlot slot not None,
-        # devices=[0],
-        **kwargs,
-    ):
-        super().__init__(alphabet, background, **kwargs)
-        
-        self.slot = slot
-        self._cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(1)
-        if self._cuhmms == NULL:
-            raise AllocationError("cudaHmmData_t", sizeof(cudaHmmData_t))
-
-    def __dealloc__(self):
-        libcuhmm.cu_hpc_utils.destroyCudaHmmbuf(self._cuhmms)
-
-    # --- Utils --------------------------------------------------------------
-
-    cdef P7_OPROFILE* _get_om_from_query(self, SearchQuery query) except NULL:
-        assert self._pli != NULL
-
-        if SearchQuery is OptimizedProfile:
-            return (<OptimizedProfile> query)._om
-
-        if SearchQuery is HMM:
-            # reallocate the profile if it is too small, otherwise just clear it
-            libhmmer.p7_profile.p7_profile_Destroy(self.profile._gm)
-            self.profile._gm = libhmmer.p7_profile.p7_profile_Create(query.M, self.alphabet._abc)
-            if self.profile._gm == NULL:
-                raise AllocationError("P7_PROFILE", sizeof(P7_OPROFILE))
-            # configure the profile from the query HMM
-            self.profile.configure(<HMM> query, self.background, 10)
-            # use the local profile as a query
-            return self._get_om_from_query[Profile](self.profile)
-
-        if SearchQuery is Profile:
-            # reallocate the optimized profile if it is too small
-            libhmmer.impl.p7_oprofile.p7_oprofile_Destroy(self.opt._om)
-            self.opt._om = libhmmer.impl.p7_oprofile.p7_oprofile_Create(query.M, self.alphabet._abc)
-            if self.opt._om == NULL:
-                raise AllocationError("P7_OPROFILE", sizeof(P7_OPROFILE))
-            # convert the profile to an optimized one
-            self.opt.convert(self.profile)
-            # use the temporary optimized profile
-            return self.opt._om
-
-        else:
-            ty = type(query).__name__
-            raise TypeError(f"Expected HMM, Profile or OptimizedProfile, found {ty}")
-
-    # --- Methods ------------------------------------------------------------
-
-    cpdef list arguments(self):
-        raise NotImplementedError("CUDAPipeline.arguments")
-
-    cpdef TopHits search_hmm(
-        self,
-        SearchQuery query,
-        SearchTargets sequences
-    ):
-        assert self._pli != NULL
-
-        cdef size_t       L
-        cdef str          ty
-        cdef int          status
-        cdef int          allocM
-        cdef hmmBuffer_t  hmmbuf
-        cdef P7_OPROFILE* om     = NULL
-        cdef TopHits      hits   = TopHits(query)
-
-        # --- Check objects ----------------------------------------------------
-
-        # check that the sequence file is in digital mode
-        if SearchTargets is SequenceFile:
-            raise NotImplementedError("file targets are not supported by CUDA pipeline")
-
-        # check that all alphabets are consistent
-        if not self.alphabet._eq(query.alphabet):
-            raise AlphabetMismatch(self.alphabet, query.alphabet)
-        if not self.alphabet._eq(sequences.alphabet):
-            raise AlphabetMismatch(self.alphabet, sequences.alphabet)
-        # get sequences fit the HMMER target limit
-        if SearchTargets is CUDADigitalSequenceBlock:
-            if sequences and len(sequences.largest()) > HMMER_TARGET_LIMIT:
-               raise ValueError(f"sequence length over comparison pipeline limit ({HMMER_TARGET_LIMIT})")
-
-        # --- HMM buffer preparation -----------------------------------------
-
-        # get the optimized profile from the query
-        if SearchQuery is HMM:
-            om = self._get_om_from_query[HMM](query)
-        elif SearchQuery is Profile:
-            om = self._get_om_from_query[Profile](query)
-        elif SearchQuery is OptimizedProfile:
-            om = self._get_om_from_query[OptimizedProfile](query)
-
-        # prepare rest
-        hmmbuf.om = om
-        hmmbuf.bg = self.background._bg
-        hmmbuf.pli = self._pli
-        hmmbuf.th = hits._th
-        openmp.omp_init_lock(&hmmbuf.merge_lock)
-
-        # --- Pipeline preparation -------------------------------------------
-
-        # configure the pipeline for the current HMM
-        status = libhmmer.p7_pipeline.p7_pli_NewModel(hmmbuf.pli, hmmbuf.om, hmmbuf.bg)
-        if status == libeasel.eslEINVAL:
-            Pipeline._missing_cutoffs(self._pli, hmmbuf.om)
-        elif status != libeasel.eslOK:
-            raise UnexpectedError(status, "p7_pli_NewModel")
-
-        # --- CUDA runtime----------------------------------------------------
-
-        with nogil:
-            # Initialize profile LUTs at least once
-            libcuhmm.oprofile.optProfileInit(self.slot._slot.dev)
-
-            # make sure the pipeline is set to search mode and ready for a new HMM
-            self._pli.mode = p7_pipemodes_e.p7_SEARCH_SEQS
-            self._pli.nseqs = 0
-
-            # move oprofile to the CUDA device and process sequences
-            # (i.e. search_loop)
-            _hmm_buffer_convert_single(&hmmbuf, self._cuhmms)
-            if SearchTargets is CUDADigitalSequenceBlock:
-                _process_seqs(
-                    self.slot._slot,
-                    sequences._cuseqs,
-                    self._cuhmms.cuOP_h,
-                    &hmmbuf,
-                    sequences._length,
-                    sequences._refs,
-                    NULL, #outinfo,
-                )
-            elif SearchTargets is SequenceFile:
-                raise NotImplementedError("file targets are not supported by CUDA pipeline")
-            else:
-                raise NotImplementedError("Pipeline.search_hmm")
-            # sort hits and set bookkeeping attributes
-            hits._sort_by_key()
-            hits._threshold(self)
-
-        # record the query metadata
-        hits._query = query
-        hits._empty = False
-        # return the hits
-        return hits
-
-    @staticmethod
-    cdef int _search_loop(
-              P7_PIPELINE* pli,
-              P7_OPROFILE* om,
-              P7_BG*       bg,
-        const ESL_SQ**     sq,
-        const size_t       n_targets,
-              P7_TOPHITS*  th,
-    ) except 1 nogil:
-        """Run the low-level search loop while the GIL is released.
-        """
-        cdef int    status
-        cdef size_t t
-
-        # configure the pipeline for the current HMM
-        status = libhmmer.p7_pipeline.p7_pli_NewModel(pli, om, bg)
-        if status == libeasel.eslEINVAL:
-            Pipeline._missing_cutoffs(pli, om)
-        elif status != libeasel.eslOK:
-            raise UnexpectedError(status, "p7_pli_NewModel")
-
-        # # run the inner loop on all sequences
-        # for t in range(n_targets):
-        #     # configure the profile, background and pipeline for the new sequence
-        #     status = libhmmer.p7_pipeline.p7_pli_NewSeq(pli, sq[t])
-        #     if status != libeasel.eslOK:
-        #         raise UnexpectedError(status, "p7_pli_NewSeq")
-        #     status = libhmmer.p7_bg.p7_bg_SetLength(bg, sq[t].n)
-        #     if status != libeasel.eslOK:
-        #         raise UnexpectedError(status, "p7_bg_SetLength")
-        #     status = libhmmer.impl.p7_oprofile.p7_oprofile_ReconfigLength(om, sq[t].n)
-        #     if status != libeasel.eslOK:
-        #         raise UnexpectedError(status, "p7_oprofile_ReconfigLength")
-        #     # run the pipeline on the target sequence
-        #     status = libhmmer.p7_pipeline.p7_Pipeline(pli, om, bg, sq[t], NULL, th)
-        #     if status == libeasel.eslEINVAL:
-        #         Pipeline._missing_cutoffs(pli, om)
-        #     elif status == libeasel.eslERANGE:
-        #         raise OverflowError("numerical overflow in the optimized vector implementation")
-        #     elif status != libeasel.eslOK:
-        #         raise UnexpectedError(status, "p7_Pipeline")
-        #     # clear pipeline for reuse for next target
-        #     libhmmer.p7_pipeline.p7_pipeline_Reuse(pli)
-
-        # Return 0 to indicate success
-        return 0
-
-    cpdef TopHits scan_seq(
-        self,
-        DigitalSequence query,
-        object targets,
-    ):
-        raise NotImplementedError("CUDAPipeline.scan_Seq")
-
-
-cdef class CUDADigitalSequenceBlock(DigitalSequenceBlock):
-    cdef cudaSeqData_t* _cuseqs
-
-    def __init__(self, Alphabet alphabet not None, object iterable = (), *, devices=[0]):
-        super().__init__(alphabet, iterable)
-
-        cdef size_t i
-        cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
-        cdef int ndev = len(devices)
-        cdef size_t tlen = self.total_length()
-
-        if ndev < 1:
-            raise ValueError(f"no CUDA device requested")
-        if ndev >= PYHMMER_COMPILE_TIME_MAX_GPUS:
-            raise ValueError(f"too many devices requested (max {PYHMMER_COMPILE_TIME_MAX_GPUS!r})")
-        for i, d in enumerate(devices):
-            devs[i] = d
-
-        # allocate CUDA buffer
-        self._cuseqs = libcuhmm.cu_hpc_utils.getCudaSeqbuf(
-            ndev,
-            devs,
-            self._length,
-            (tlen + (self._length - 1)) / self._length,
-        )
-        if self._cuseqs is NULL:
-            raise AllocationError("cudaSeqData_t", sizeof(cudaSeqData_t))
-
-        # serialize sequences into CUDA buffer
-        with nogil:
-            libcuhmm.cu_hpc_utils.seq_buffer_concat(
-                self._length,
-                tlen,
-                self._refs,
-                self._cuseqs
-            )
-            for i in range(self._cuseqs.ndev):
-                _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(self._cuseqs.stream[i]));
-
-
-cdef class CUDASlot:
-    cdef slotInfo_t* _slot
-    cdef readonly CUDASlotPool pool
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
-
-    def close(self):
-        libcuhmm.cu_slot.slotPut(self._slot, self.pool._pool)
-        self._slot = NULL
-
-
-cdef class CUDASlotPool:
-
-    cdef slotPool_t* _pool
-    cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] _devices
-    cdef int _num_devices
-
-    def __cinit__(self):
-        self._pool = NULL
-
-    def __init__(
-        self,
-        devices=[0],
-        *,
-        nstream=6,
-        seq_buffer_len=20000,
-    ):
-        self._num_devices = len(devices)
-        if self._num_devices == 0:
-            raise ValueError(f"no devices given")
-
-        for i, d in enumerate(devices):
-            self._devices[i] = d
-
-        for i in range(self._num_devices):
-            _check_cuda(cuda.bindings.cyruntime.cudaSetDevice(self._devices[i]))
-            _check_cuda(cuda.bindings.cyruntime.cudaSetDeviceFlags(cuda.bindings.cyruntime.cudaDeviceScheduleBlockingSync))
-
-        libcuhmm.cu_slot.slotPoolDestroy(self._pool)
-        self._pool = libcuhmm.cu_slot.slotPoolCreate(
-            self._num_devices,
-            self._devices,
-            nstream,
-            seq_buffer_len,
-            INITIAL_SEQLEN_ALLOC_SIZE,
-            INITIAL_DEV_OPROFILE_SIZE,
-        )
-        if self._pool is NULL:
-            raise RuntimeError("failed to create slot pool")
-
-    def __dealloc__(self):
-        libcuhmm.cu_slot.slotPoolDestroy(self._pool)
-        self._pool = NULL
-
-    cpdef CUDASlot get(self, int node = 0):
-        cdef CUDASlot slot = CUDASlot.__new__(CUDASlot)
-        slot._slot = libcuhmm.cu_slot.slotGet(node, self._pool)
-        assert slot._slot
-        slot.pool = self
-        return slot
-
-
-
-# --- Functions --------------------------------------------------------------
 
 cdef extern from "impl_cuda/utils.h" nogil:
     double Wtime()
@@ -468,7 +111,7 @@ cdef extern from * nogil:
                                 P7_TOPHITS *hitlist, float fwdsc);
     }
 
-    static int finishSeqCpu(int nseq,
+    static int _finishSeqCpu(int nseq,
                         ESL_SQ **seqs_compact,
                         float *fwdPassScr,
                         unsigned char *bckHasOwnScale,
@@ -566,7 +209,7 @@ cdef extern from * nogil:
                                 memcpy(bckXmxBuf_sub, bckXmxBuf+xoff, sizeof(*bckXmxBuf_sub)*xlen);
 
                                 //#pragma omp task affinity(fwdXmxBuf_sub[0])
-                                finishSeqCpu(nsub,
+                                _finishSeqCpu(nsub,
                                              seqs_compact_sub,
                                              fwdPassScr_sub,
                                              bckHasOwnScale_sub,
@@ -809,7 +452,7 @@ cdef extern from * nogil:
 
                         //#pragma omp task affinity(fwdXmxBuf[0])
                         if(g_do_proc_cpu_work_final)
-                            finishSeqCpu(npass,
+                            _finishSeqCpu(npass,
                                         seqs_compact,
                                         fwdPassScr,
                                         bckHasOwnScale,
@@ -868,6 +511,18 @@ cdef extern from * nogil:
     bint g_do_proc_cpu_work
     bint g_do_proc_cpu_work_final
 
+    int _finishSeqCpu(
+        int nseq,
+        ESL_SQ **seqs_compact,
+        float *fwdPassScr,
+        unsigned char *bckHasOwnScale,
+        long long *xmxOff,
+        float *fwdXmxBuf,
+        float *bckXmxBuf,
+        hmmBuffer_t *hmm,
+        void *outinfo
+    )
+
     int _process_seqs(
         slotInfo_t *sinfo,
         cudaSeqData_t *cuseqs,
@@ -896,6 +551,555 @@ cdef int _hmm_buffer_convert_single(hmmBuffer_t *hmm, cudaHmmData_t* cuhmms) exc
 cdef int _seq_buffer_convert(ESL_SQ **seqs, int nseq, size_t totlen, cudaSeqData_t *cuseqs) except 1 nogil:
     libcuhmm.cu_hpc_utils.seq_buffer_concat(nseq, totlen, seqs, cuseqs)
     return 0
+
+
+# --- Python imports ---------------------------------------------------------
+
+import threading
+
+from pyhmmer.errors import (
+    AllocationError,
+    UnexpectedError,
+    AlphabetMismatch,
+    MissingCutoffs,
+    InvalidParameter,
+    InvalidHMM,
+)
+
+# --
+
+ctypedef fused SearchTargets:
+    SequenceFile
+    CUDADigitalSequenceBlock
+
+ctypedef fused SearchQuery:
+    HMM
+    Profile
+    OptimizedProfile
+
+# ---
+
+cdef extern from *:
+    """
+    #define PYHMMER_COMPILE_TIME_MAX_GPUS 16
+    """
+    const size_t PYHMMER_COMPILE_TIME_MAX_GPUS
+
+cdef size_t HMMER_TARGET_LIMIT = 100000
+cdef size_t INITIAL_SEQLEN_ALLOC_SIZE = 360
+cdef size_t INITIAL_DEV_OPROFILE_SIZE = 1024 * 1024
+
+# ---
+
+cdef class CUDAPipeline(Pipeline):
+    cdef cudaHmmData_t* _cuhmms
+    
+    cdef readonly CUDASlot slot
+    cdef slotInfo_t* sinfo
+    # cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
+    # cdef int ndev
+
+    M_HINT = 1         # default model size
+    L_HINT = 1         # default sequence size
+
+    def __cinit__(self):
+        self._cuhmms = NULL
+
+    def __init__(
+        self,
+        Alphabet alphabet,
+        Background background = None,
+        *,
+        CUDASlot slot not None,
+        # devices=[0],
+        **kwargs,
+    ):
+        super().__init__(alphabet, background, **kwargs)
+        
+        self.slot = slot
+        self._cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(1)
+        if self._cuhmms == NULL:
+            raise AllocationError("cudaHmmData_t", sizeof(cudaHmmData_t))
+
+    def __dealloc__(self):
+        libcuhmm.cu_hpc_utils.destroyCudaHmmbuf(self._cuhmms)
+
+    # --- Utils --------------------------------------------------------------
+
+    cdef P7_OPROFILE* _get_om_from_query(self, SearchQuery query) except NULL:
+        assert self._pli != NULL
+
+        if SearchQuery is OptimizedProfile:
+            return (<OptimizedProfile> query)._om
+
+        if SearchQuery is HMM:
+            # reallocate the profile if it is too small, otherwise just clear it
+            libhmmer.p7_profile.p7_profile_Destroy(self.profile._gm)
+            self.profile._gm = libhmmer.p7_profile.p7_profile_Create(query.M, self.alphabet._abc)
+            if self.profile._gm == NULL:
+                raise AllocationError("P7_PROFILE", sizeof(P7_OPROFILE))
+            # configure the profile from the query HMM
+            self.profile.configure(<HMM> query, self.background, 10)
+            # use the local profile as a query
+            return self._get_om_from_query[Profile](self.profile)
+
+        if SearchQuery is Profile:
+            # reallocate the optimized profile if it is too small
+            libhmmer.impl.p7_oprofile.p7_oprofile_Destroy(self.opt._om)
+            self.opt._om = libhmmer.impl.p7_oprofile.p7_oprofile_Create(query.M, self.alphabet._abc)
+            if self.opt._om == NULL:
+                raise AllocationError("P7_OPROFILE", sizeof(P7_OPROFILE))
+            # convert the profile to an optimized one
+            self.opt.convert(self.profile)
+            # use the temporary optimized profile
+            return self.opt._om
+
+        else:
+            ty = type(query).__name__
+            raise TypeError(f"Expected HMM, Profile or OptimizedProfile, found {ty}")
+
+    # --- Methods ------------------------------------------------------------
+
+    cpdef list arguments(self):
+        raise NotImplementedError("CUDAPipeline.arguments")
+
+    cpdef TopHits search_hmm(
+        self,
+        SearchQuery query,
+        SearchTargets sequences
+    ):
+        assert self._pli != NULL
+
+        cdef size_t       L
+        cdef str          ty
+        cdef int          status
+        cdef int          allocM
+        cdef hmmBuffer_t  hmmbuf
+        cdef P7_OPROFILE* om     = NULL
+        cdef TopHits      hits   = TopHits(query)
+
+        # --- Check objects ----------------------------------------------------
+
+        # check that the sequence file is in digital mode
+        if SearchTargets is SequenceFile:
+            raise NotImplementedError("file targets are not supported by CUDA pipeline")
+
+        # check that all alphabets are consistent
+        if not self.alphabet._eq(query.alphabet):
+            raise AlphabetMismatch(self.alphabet, query.alphabet)
+        if not self.alphabet._eq(sequences.alphabet):
+            raise AlphabetMismatch(self.alphabet, sequences.alphabet)
+        # get sequences fit the HMMER target limit
+        if SearchTargets is CUDADigitalSequenceBlock:
+            if sequences and len(sequences.largest()) > HMMER_TARGET_LIMIT:
+               raise ValueError(f"sequence length over comparison pipeline limit ({HMMER_TARGET_LIMIT})")
+
+        # --- HMM buffer preparation -----------------------------------------
+
+        # get the optimized profile from the query
+        if SearchQuery is HMM:
+            om = self._get_om_from_query[HMM](query)
+        elif SearchQuery is Profile:
+            om = self._get_om_from_query[Profile](query)
+        elif SearchQuery is OptimizedProfile:
+            om = self._get_om_from_query[OptimizedProfile](query)
+
+        # prepare rest
+        hmmbuf.om = om
+        hmmbuf.bg = self.background._bg
+        hmmbuf.pli = self._pli
+        hmmbuf.th = hits._th
+        openmp.omp_init_lock(&hmmbuf.merge_lock)
+
+        # --- Pipeline preparation -------------------------------------------
+
+        # configure the pipeline for the current HMM
+        status = libhmmer.p7_pipeline.p7_pli_NewModel(hmmbuf.pli, hmmbuf.om, hmmbuf.bg)
+        if status == libeasel.eslEINVAL:
+            Pipeline._missing_cutoffs(self._pli, hmmbuf.om)
+        elif status != libeasel.eslOK:
+            raise UnexpectedError(status, "p7_pli_NewModel")
+
+        # --- CUDA runtime----------------------------------------------------
+
+        with nogil:
+            # Initialize profile LUTs at least once
+            libcuhmm.oprofile.optProfileInit(self.slot._slot.dev)
+
+            # make sure the pipeline is set to search mode and ready for a new HMM
+            self._pli.mode = p7_pipemodes_e.p7_SEARCH_SEQS
+            self._pli.nseqs = 0
+
+            # move oprofile to the CUDA device and process sequences
+            # (i.e. search_loop)
+            _hmm_buffer_convert_single(&hmmbuf, self._cuhmms)
+            if SearchTargets is CUDADigitalSequenceBlock:
+                _process_seqs(
+                    self.slot._slot,
+                    sequences._cuseqs,
+                    self._cuhmms.cuOP_h,
+                    &hmmbuf,
+                    sequences._length,
+                    sequences._refs,
+                    NULL, #outinfo,
+                )
+            elif SearchTargets is SequenceFile:
+                raise NotImplementedError("file targets are not supported by CUDA pipeline")
+            else:
+                raise NotImplementedError("Pipeline.search_hmm")
+            # sort hits and set bookkeeping attributes
+            hits._sort_by_key()
+            hits._threshold(self)
+
+        # record the query metadata
+        hits._query = query
+        hits._empty = False
+        # return the hits
+        return hits
+
+    @staticmethod
+    cdef int _search_loop_cuda(
+        #       P7_PIPELINE* pli,
+        #       P7_OPROFILE* om,
+        #       P7_BG*       bg,
+        # const ESL_SQ**     sq,
+        # const size_t       n_targets,
+        #       P7_TOPHITS*  th,
+        slotInfo_t* sinfo,
+        cudaSeqData_t *cuseqs,
+        oprofile_t *cuOP_h,
+        hmmBuffer_t *hmm,
+        int nseq,
+        ESL_SQ **seqs,
+    ) except 1 nogil:
+        """Run the low-level search loop while the GIL is released.
+        """
+        cdef int    status
+        cdef size_t t
+        cdef long long int npass
+        cdef long long int xmxBufLen
+        cdef size_t xmx_sz
+        cdef ESL_SQ** seqs_compact
+        cdef float* fwdPassScr
+        cdef unsigned char* bckHasOwnScale
+        cdef long long int* xmxOff
+        cdef long long int xlen
+        cdef float* fwdXmxBuf
+        cdef float* bckXmxBuf
+
+
+        # early exit when there is nothing to process
+        if nseq == 0:
+            return 0
+
+        #
+        cdef int dev = sinfo.dev
+        cdef cuFilterCtx_t *ctx = sinfo.ctx
+        cdef cudaStream_t stream = sinfo.stream
+
+        # ESL_GETOPTS *go = outinfo->go;
+        cdef ESL_GETOPTS *go = NULL
+
+        _check_cuda(cuda.bindings.cyruntime.cudaSetDevice(dev))
+
+        libcuhmm.oprofile.optProfileHostToDev(dev, cuOP_h, sinfo.cuOP_d, stream)
+        ##printf("total profile memory on device: %i\n", sinfo->cuOP_d->totalMem_sz);
+        #printf("%d: launching kernel on GPU %d!\n", omp_get_thread_num(), dev);
+
+        # H2D copy of profile data
+        # for now, at read time, each  profile
+        # is uploaded into each GPU memory
+
+        # from p7_pipeline_Create()
+        # double F1 = ((go && esl_opt_IsOn(go, "--F1")) ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F1")) : 0.02);
+        # double F2 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F2")) : 1e-3);
+        # double F3 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F3")) : 1e-5);
+        cdef double F1 = hmm.pli.F1
+        cdef double F2 = hmm.pli.F2
+        cdef double F3 = hmm.pli.F3
+        # printf("F1: %lf, F2: %lf, F3: %lf\n", F1, F2, F3);
+
+        # wait for sequence buffer prefetch;
+        # this is not strictly necessary as if a transfer hasn't
+        # concluded the final parts will be fetched from host mem
+        for i in range(cuseqs.ndev):
+            if cuseqs.devs[i] == dev:
+                _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(cuseqs.stream[i]))
+                break
+
+        # double t = Wtime();
+
+        # call cuda kernels on (cuseqs->[nseq, offs_d, seqs_d], cuOP_d)
+        cuMSVFilter( ctx, sinfo.cuOP_d, F1, nseq, cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuBiasFilter(ctx, sinfo.cuOP_d, F1,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuVitFilter( ctx, sinfo.cuOP_d, F2,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuFwdFilter( ctx, sinfo.cuOP_d, F3,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuBckFilter( ctx, sinfo.cuOP_d,           cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+
+        # t = Wtime()-t;
+        # printf("time to process %lld seqs in device: %lf secs, model size: %d\n", nseq, t, hmm->om->M); fflush(stdout);
+        # printf("%lld seqs passed MSV filter\n", ctx->msvPassNum_h[0]);
+        # printf("%lld seqs passed Bias filter\n", ctx->biasPassNum_h[0]);
+        # printf("%lld seqs passed Viterbi filter\n", ctx->vitPassNum_h[0]);
+        # printf("%lld seqs passed Forward filter\n", ctx->fwdPassNum_h[0]);
+
+        npass = ctx.fwdPassNum_h[0]
+
+        # g_do_proc_cpu_work always 1 unless we are timing a run with I/O, buffer prep and GPU processing only
+        if g_do_proc_cpu_work and npass > 0:
+            # copy xmx offsets of passed sequences
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.xmxOff_h,
+                                        ctx.fwdXmxOff_d,
+                                        sizeof(long long int)*(npass+1),
+                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                                        stream))
+
+            _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(stream))
+
+            # copy back info of passed sequences:
+            # * indices
+            # * fwd scores
+            # * bckHasOwnScale_h
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.fwdPassInd_h,
+                                        ctx.fwdPassInd_d,
+                                        sizeof(long long int)*npass,
+                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                                        stream))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.fwdPassScr_h,
+                                        ctx.fwdPassScr_d,
+                                        sizeof(float)*npass,
+                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                                        stream))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.bckHasOwnScale_h,
+                                        ctx.bckHasOwnScale_d,
+                                        sizeof(unsigned char)*npass,
+                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                                        stream))
+
+            xmxBufLen = sinfo.xmxOff_h[npass]
+
+            xmx_sz = sizeof(float)*xmxBufLen
+            if xmx_sz > sinfo.xmxBuf_alloc:
+                    _check_cuda(cuda.bindings.cyruntime.cudaFreeHost(sinfo.fwdXmxBuf_h))
+                    _check_cuda(cuda.bindings.cyruntime.cudaFreeHost(sinfo.bckXmxBuf_h))
+                    sinfo.xmxBuf_alloc = xmx_sz
+                    _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void**>&sinfo.fwdXmxBuf_h, sinfo.xmxBuf_alloc));
+                    _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void**>&sinfo.bckXmxBuf_h, sinfo.xmxBuf_alloc));
+
+            # copy xmx buffers of passed sequences
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.fwdXmxBuf_h,
+                                        ctx.fwdXmxBuf_d,
+                                        sizeof(float)*xmxBufLen,
+                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                                        stream))
+
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.bckXmxBuf_h,
+                                        ctx.bckXmxBuf_d,
+                                        sizeof(float)*xmxBufLen,
+                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                                        stream))
+
+            _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(stream))
+
+            # copy passed sequences data back on cpu in the
+            # buffers of the corresponding ESL_SQ structures
+
+            seqs_compact = <ESL_SQ**> malloc(sizeof(ESL_SQ*)*npass)
+            fwdPassScr = <float*> malloc(sizeof(float)*npass)
+            bckHasOwnScale = <unsigned char*> malloc(sizeof(unsigned char)*npass)
+
+            xmxOff = <long long int*> malloc(sizeof(long long int)*(npass+1))
+
+            memcpy(fwdPassScr, sinfo.fwdPassScr_h, sizeof(float)*npass)
+            memcpy(bckHasOwnScale, sinfo.bckHasOwnScale_h, sizeof(unsigned char)*npass)
+            memcpy(xmxOff, sinfo.xmxOff_h, sizeof(long long int)*(npass+1))
+
+            for j in range(npass):
+                seqs_compact[j] = seqs[sinfo.fwdPassInd_h[j]]
+                #printf("fwdPassInd_h[%i] = %i | fwdPassScr[%i] = %f\n", j, sinfo->fwdPassInd_h[j], j, fwdPassScr[j]);
+
+            xlen = sinfo.xmxOff_h[npass]
+
+            fwdXmxBuf = <float*> malloc(sizeof(float)*xlen)
+            bckXmxBuf = <float*> malloc(sizeof(float)*xlen)
+
+            memcpy(fwdXmxBuf, sinfo.fwdXmxBuf_h, sizeof(float)*xlen)
+            memcpy(bckXmxBuf, sinfo.bckXmxBuf_h, sizeof(float)*xlen)
+
+            #pragma omp atomic update relaxed
+            #g_work_counter += 1
+
+            #//#pragma omp task affinity(fwdXmxBuf[0])
+            if g_do_proc_cpu_work_final:
+                _finishSeqCpu(npass,
+                            seqs_compact,
+                            fwdPassScr,
+                            bckHasOwnScale,
+                            xmxOff,
+                            fwdXmxBuf,
+                            bckXmxBuf,
+                            hmm,
+                            NULL)
+        
+        '''
+        # all of this just to report the correct
+        # number of sequences that passed each filter
+        # in the output ffs...
+        #P7_OPROFILE *om  = p7_oprofile_Copy(hmm->om);
+        #P7_PIPELINE *pli = p7_pipeline_Create(go, om->M, 100, FALSE, p7_SEARCH_SEQS);
+        P7_PIPELINE *pli = p7_pipeline_Create(go, hmm->om->M, 100, FALSE, p7_SEARCH_SEQS);
+        #P7_BG       *bg  = p7_bg_Create(outinfo->abc);
+
+        pli.n_past_msv  = ctx.msvPassNum_h[0];
+        pli.n_past_bias = ctx.biasPassNum_h[0];
+        pli.n_past_vit  = ctx.vitPassNum_h[0];
+        pli.n_past_fwd  = ctx.fwdPassNum_h[0];
+
+        # the total number of sequences and residues
+        # processed by a pipeline are accumulated in
+        # in the pli structure by p7_pli_NewSeq();
+        # in the CPU code this function is called
+        # for every sequence while in the GPU path
+        # it is called (above) only for those sequences
+        # that pass Forward thus we need to set their values
+        # here after the processing loop using the total
+        # number of sequences processed in this buffer
+        # and their total length
+        pli.nseqs = nseq
+        pli.nres  = cuseqs.seqOff_m[nseq]
+
+        # fold this task's hits and pipeline statistics into the model's
+        # shared ones; no need for a critical
+        # section as the pipeline is only updated here, with one
+        # process_seqs() call per model
+        p7_pipeline_Merge(hmm.pli, pli)
+
+        #p7_oprofile_Destroy(om);
+        p7_pipeline_Destroy(pli)
+        #p7_bg_Destroy(bg);
+        '''
+
+        # Return 0 to indicate success
+        return 0
+
+    cpdef TopHits scan_seq(
+        self,
+        DigitalSequence query,
+        object targets,
+    ):
+        raise NotImplementedError("CUDAPipeline.scan_Seq")
+
+
+cdef class CUDADigitalSequenceBlock(DigitalSequenceBlock):
+    cdef cudaSeqData_t* _cuseqs
+
+    def __init__(self, Alphabet alphabet not None, object iterable = (), *, devices=[0]):
+        super().__init__(alphabet, iterable)
+
+        cdef size_t i
+        cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
+        cdef int ndev = len(devices)
+        cdef size_t tlen = self.total_length()
+
+        if ndev < 1:
+            raise ValueError(f"no CUDA device requested")
+        if ndev >= PYHMMER_COMPILE_TIME_MAX_GPUS:
+            raise ValueError(f"too many devices requested (max {PYHMMER_COMPILE_TIME_MAX_GPUS!r})")
+        for i, d in enumerate(devices):
+            devs[i] = d
+
+        # allocate CUDA buffer
+        self._cuseqs = libcuhmm.cu_hpc_utils.getCudaSeqbuf(
+            ndev,
+            devs,
+            self._length,
+            (tlen + (self._length - 1)) / self._length,
+        )
+        if self._cuseqs is NULL:
+            raise AllocationError("cudaSeqData_t", sizeof(cudaSeqData_t))
+
+        # serialize sequences into CUDA buffer
+        with nogil:
+            libcuhmm.cu_hpc_utils.seq_buffer_concat(
+                self._length,
+                tlen,
+                self._refs,
+                self._cuseqs
+            )
+            for i in range(self._cuseqs.ndev):
+                _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(self._cuseqs.stream[i]));
+
+
+cdef class CUDASlot:
+    cdef slotInfo_t* _slot
+    cdef readonly CUDASlotPool pool
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def close(self):
+        libcuhmm.cu_slot.slotPut(self._slot, self.pool._pool)
+        self._slot = NULL
+
+
+cdef class CUDASlotPool:
+
+    cdef slotPool_t* _pool
+    cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] _devices
+    cdef int _num_devices
+
+    def __cinit__(self):
+        self._pool = NULL
+
+    def __init__(
+        self,
+        devices=[0],
+        *,
+        nstream=6,
+        seq_buffer_len=20000,
+    ):
+        self._num_devices = len(devices)
+        if self._num_devices == 0:
+            raise ValueError(f"no devices given")
+
+        for i, d in enumerate(devices):
+            self._devices[i] = d
+
+        for i in range(self._num_devices):
+            _check_cuda(cuda.bindings.cyruntime.cudaSetDevice(self._devices[i]))
+            _check_cuda(cuda.bindings.cyruntime.cudaSetDeviceFlags(cuda.bindings.cyruntime.cudaDeviceScheduleBlockingSync))
+
+        libcuhmm.cu_slot.slotPoolDestroy(self._pool)
+        self._pool = libcuhmm.cu_slot.slotPoolCreate(
+            self._num_devices,
+            self._devices,
+            nstream,
+            seq_buffer_len,
+            INITIAL_SEQLEN_ALLOC_SIZE,
+            INITIAL_DEV_OPROFILE_SIZE,
+        )
+        if self._pool is NULL:
+            raise RuntimeError("failed to create slot pool")
+
+    def __dealloc__(self):
+        libcuhmm.cu_slot.slotPoolDestroy(self._pool)
+        self._pool = NULL
+
+    cpdef CUDASlot get(self, int node = 0):
+        cdef CUDASlot slot = CUDASlot.__new__(CUDASlot)
+        slot._slot = libcuhmm.cu_slot.slotGet(node, self._pool)
+        assert slot._slot
+        slot.pool = self
+        return slot
+
+
+
+# --- Functions --------------------------------------------------------------
+
+
 
 # WIP
 def run(
