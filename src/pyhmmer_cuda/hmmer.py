@@ -35,7 +35,7 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
             **options
         )
 
-        self.slot_pool = CUDASlotPool(nstream=self.cpus)
+        self.slot_pool = CUDASlotPool(nstream=self.cpus, seq_buffer_len=len(targets))
 
     def _new_worker(
         self,
