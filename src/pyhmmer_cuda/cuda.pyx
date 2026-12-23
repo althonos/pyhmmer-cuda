@@ -537,7 +537,7 @@ cdef int _check_cuda(cudaError_t err) except 1 nogil:
     cdef const char* s
     if err != cuda.bindings.cyruntime.cudaSuccess:
         s = cuda.bindings.cyruntime.cudaGetErrorString(err)
-        raise RuntimeError("CUDA error encountered: {}", s.encode('ascii'))
+        raise RuntimeError("CUDA error encountered: {}", s.encode('ascii', 'ignore'))
     return 0
 
 
@@ -734,14 +734,14 @@ cdef class CUDAPipeline(Pipeline):
             # (i.e. search_loop)
             _hmm_buffer_convert_single(&hmmbuf, self._cuhmms)
             if SearchTargets is CUDADigitalSequenceBlock:
-                _process_seqs(
+                CUDAPipeline._search_loop_cuda(
                     self.slot._slot,
                     sequences._cuseqs,
                     self._cuhmms.cuOP_h,
                     &hmmbuf,
                     sequences._length,
                     sequences._refs,
-                    NULL, #outinfo,
+                    # NULL, #outinfo,
                 )
             elif SearchTargets is SequenceFile:
                 raise NotImplementedError("file targets are not supported by CUDA pipeline")
@@ -774,50 +774,29 @@ cdef class CUDAPipeline(Pipeline):
     ) except 1 nogil:
         """Run the low-level search loop while the GIL is released.
         """
-        cdef int    status
-        cdef size_t t
-        cdef long long int npass
-        cdef long long int xmxBufLen
-        cdef size_t xmx_sz
-        cdef ESL_SQ** seqs_compact
-        cdef float* fwdPassScr
+        cdef long long int  npass
+        cdef long long int  xmxBufLen
+        cdef size_t         xmx_sz
+        cdef ESL_SQ**       seqs_compact
+        cdef float*         fwdPassScr
         cdef unsigned char* bckHasOwnScale
         cdef long long int* xmxOff
-        cdef long long int xlen
-        cdef float* fwdXmxBuf
-        cdef float* bckXmxBuf
-
+        cdef long long int  xlen
+        cdef float*         fwdXmxBuf
+        cdef float*         bckXmxBuf
+        cdef int            dev             = sinfo.dev
+        cdef cuFilterCtx_t* ctx             = sinfo.ctx
+        cdef cudaStream_t   stream          = sinfo.stream
 
         # early exit when there is nothing to process
         if nseq == 0:
             return 0
 
-        #
-        cdef int dev = sinfo.dev
-        cdef cuFilterCtx_t *ctx = sinfo.ctx
-        cdef cudaStream_t stream = sinfo.stream
-
-        # ESL_GETOPTS *go = outinfo->go;
-        cdef ESL_GETOPTS *go = NULL
-
+        # copy profile to device
         _check_cuda(cuda.bindings.cyruntime.cudaSetDevice(dev))
-
         libcuhmm.oprofile.optProfileHostToDev(dev, cuOP_h, sinfo.cuOP_d, stream)
         ##printf("total profile memory on device: %i\n", sinfo->cuOP_d->totalMem_sz);
         #printf("%d: launching kernel on GPU %d!\n", omp_get_thread_num(), dev);
-
-        # H2D copy of profile data
-        # for now, at read time, each  profile
-        # is uploaded into each GPU memory
-
-        # from p7_pipeline_Create()
-        # double F1 = ((go && esl_opt_IsOn(go, "--F1")) ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F1")) : 0.02);
-        # double F2 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F2")) : 1e-3);
-        # double F3 = ( go                              ? ESL_MIN(1.0, esl_opt_GetReal(go, "--F3")) : 1e-5);
-        cdef double F1 = hmm.pli.F1
-        cdef double F2 = hmm.pli.F2
-        cdef double F3 = hmm.pli.F3
-        # printf("F1: %lf, F2: %lf, F3: %lf\n", F1, F2, F3);
 
         # wait for sequence buffer prefetch;
         # this is not strictly necessary as if a transfer hasn't
@@ -827,13 +806,11 @@ cdef class CUDAPipeline(Pipeline):
                 _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(cuseqs.stream[i]))
                 break
 
-        # double t = Wtime();
-
         # call cuda kernels on (cuseqs->[nseq, offs_d, seqs_d], cuOP_d)
-        cuMSVFilter( ctx, sinfo.cuOP_d, F1, nseq, cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
-        cuBiasFilter(ctx, sinfo.cuOP_d, F1,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
-        cuVitFilter( ctx, sinfo.cuOP_d, F2,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
-        cuFwdFilter( ctx, sinfo.cuOP_d, F3,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuMSVFilter( ctx, sinfo.cuOP_d, hmm.pli.F1, nseq, cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuBiasFilter(ctx, sinfo.cuOP_d, hmm.pli.F1,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuVitFilter( ctx, sinfo.cuOP_d, hmm.pli.F2,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
+        cuFwdFilter( ctx, sinfo.cuOP_d, hmm.pli.F3,       cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
         cuBckFilter( ctx, sinfo.cuOP_d,           cuseqs.seqOff_m, cuseqs.seqBuf_m, stream)
 
         # t = Wtime()-t;
@@ -848,11 +825,13 @@ cdef class CUDAPipeline(Pipeline):
         # g_do_proc_cpu_work always 1 unless we are timing a run with I/O, buffer prep and GPU processing only
         if g_do_proc_cpu_work and npass > 0:
             # copy xmx offsets of passed sequences
-            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.xmxOff_h,
-                                        ctx.fwdXmxOff_d,
-                                        sizeof(long long int)*(npass+1),
-                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
-                                        stream))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(
+                sinfo.xmxOff_h,
+                ctx.fwdXmxOff_d,
+                sizeof(long long int)*(npass+1),
+                cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                stream
+            ))
 
             _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(stream))
 
@@ -860,21 +839,27 @@ cdef class CUDAPipeline(Pipeline):
             # * indices
             # * fwd scores
             # * bckHasOwnScale_h
-            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.fwdPassInd_h,
-                                        ctx.fwdPassInd_d,
-                                        sizeof(long long int)*npass,
-                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
-                                        stream))
-            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.fwdPassScr_h,
-                                        ctx.fwdPassScr_d,
-                                        sizeof(float)*npass,
-                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
-                                        stream))
-            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.bckHasOwnScale_h,
-                                        ctx.bckHasOwnScale_d,
-                                        sizeof(unsigned char)*npass,
-                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
-                                        stream))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(
+                sinfo.fwdPassInd_h,
+                ctx.fwdPassInd_d,
+                sizeof(long long int)*npass,
+                cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                stream
+            ))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(
+                sinfo.fwdPassScr_h,
+                ctx.fwdPassScr_d,
+                sizeof(float)*npass,
+                cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                stream
+            ))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(
+                sinfo.bckHasOwnScale_h,
+                ctx.bckHasOwnScale_d,
+                sizeof(unsigned char)*npass,
+                cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                stream
+            ))
 
             xmxBufLen = sinfo.xmxOff_h[npass]
 
@@ -887,17 +872,20 @@ cdef class CUDAPipeline(Pipeline):
                     _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void**>&sinfo.bckXmxBuf_h, sinfo.xmxBuf_alloc));
 
             # copy xmx buffers of passed sequences
-            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.fwdXmxBuf_h,
-                                        ctx.fwdXmxBuf_d,
-                                        sizeof(float)*xmxBufLen,
-                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
-                                        stream))
-
-            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(sinfo.bckXmxBuf_h,
-                                        ctx.bckXmxBuf_d,
-                                        sizeof(float)*xmxBufLen,
-                                        cudaMemcpyKind.cudaMemcpyDeviceToHost,
-                                        stream))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(
+                sinfo.fwdXmxBuf_h,
+                ctx.fwdXmxBuf_d,
+                sizeof(float)*xmxBufLen,
+                cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                stream
+            ))
+            _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(
+                sinfo.bckXmxBuf_h,
+                ctx.bckXmxBuf_d,
+                sizeof(float)*xmxBufLen,
+                cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                stream
+            ))
 
             _check_cuda(cuda.bindings.cyruntime.cudaStreamSynchronize(stream))
 
