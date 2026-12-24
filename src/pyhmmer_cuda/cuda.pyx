@@ -646,7 +646,7 @@ cdef class _PartialSearchResult:
     cpdef TopHits finish(self):
         # guard to avoid being called more than once
         if self.hits is None:
-            return None
+            raise RuntimeError("finish() called more than once")
         # finish processing on the CPU
         with nogil:
             _finishSeqCpu(
@@ -829,6 +829,7 @@ cdef class CUDAPipeline(Pipeline):
             else:
                 raise NotImplementedError("Pipeline.search_hmm")
 
+        assert res.hits is not None
         return res
 
     cpdef TopHits search_hmm(
