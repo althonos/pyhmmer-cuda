@@ -92,7 +92,7 @@ cdef extern from * nogil:
     r"""
 
     #define DYN_LOAD_BAL_MIN_BUF_SIZE (1)
-    
+
     #define CHECK_CUDA(call) {                                                   \
         cudaError_t err = call;                                                    \
         if( cudaSuccess != err) {                                                \
@@ -601,7 +601,7 @@ ctypedef struct partialResult_t:
     long long *xmxOff
     float *fwdXmxBuf
     float *bckXmxBuf
-    
+
 
 cdef class _PartialSearchResult:
     """An opaque object representing a partial result from the GPU pipeline.
@@ -643,10 +643,35 @@ cdef class _PartialSearchResult:
     #     Pipeline pipeline not None,
     # )
 
+    cpdef TopHits finish(self):
+        # guard to avoid being called more than once
+        if self.hits is None:
+            return None
+        # finish processing on the CPU
+        with nogil:
+            _finishSeqCpu(
+                self.res.nseq,
+                self.res.seqs_compact,
+                self.res.fwdPassScr,
+                self.res.bckHasOwnScale,
+                self.res.xmxOff,
+                self.res.fwdXmxBuf,
+                self.res.bckXmxBuf,
+                &self.hmmbuf,
+                NULL,
+            )
+            # sort hits and set bookkeeping attributes
+            self.hits._sort_by_key()
+            self.hits._threshold(self.pli)
+        # record the query metadata
+        self.hits._empty = False
+        hits, self.hits = self.hits, None
+        return hits
+
 
 cdef class CUDAPipeline(Pipeline):
     cdef cudaHmmData_t* _cuhmms
-    
+
     cdef readonly CUDASlot slot
     cdef slotInfo_t* sinfo
     # cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
@@ -667,7 +692,7 @@ cdef class CUDAPipeline(Pipeline):
         **kwargs,
     ):
         super().__init__(alphabet, background, **kwargs)
-        
+
         self.slot = slot
         self._cuhmms = libcuhmm.cu_hpc_utils.getCudaHmmbuf(1)
         if self._cuhmms == NULL:
@@ -715,12 +740,14 @@ cdef class CUDAPipeline(Pipeline):
     cpdef list arguments(self):
         raise NotImplementedError("CUDAPipeline.arguments")
 
-    cpdef TopHits search_hmm(
+    cpdef _PartialSearchResult _search_hmm_gpu(
         self,
         SearchQuery query,
-        SearchTargets sequences
+        SearchTargets sequences,
     ):
         assert self._pli != NULL
+        assert query is not None
+        assert sequences is not None
 
         cdef size_t       L
         cdef str          ty
@@ -757,10 +784,10 @@ cdef class CUDAPipeline(Pipeline):
         # --- Results preparation --------------------------------------------
 
         cdef _PartialSearchResult res = _PartialSearchResult.__new__(_PartialSearchResult)
-        
+
         res.hits = TopHits(query)
         res.hmmbuf.th = res.hits._th
-        
+
         res.background = self.background
         res.hmmbuf.bg = res.background._bg
 
@@ -770,7 +797,7 @@ cdef class CUDAPipeline(Pipeline):
         res.om = OptimizedProfile.__new__(OptimizedProfile) # FIXME
         res.om.alphabet = self.alphabet
         # local copy of the optimized profile
-        # FIXME: maybe delegate the copy only after some hits are found and 
+        # FIXME: maybe delegate the copy only after some hits are found and
         #        the optimized profile is further needed by another thread?
         res.om._om = libhmmer.impl.p7_oprofile.p7_oprofile_Copy(om)
         res.hmmbuf.om = res.om._om
@@ -802,28 +829,18 @@ cdef class CUDAPipeline(Pipeline):
             else:
                 raise NotImplementedError("Pipeline.search_hmm")
 
-            # finish processing on the CPU
-            _finishSeqCpu(
-                res.res.nseq,
-                res.res.seqs_compact,
-                res.res.fwdPassScr,
-                res.res.bckHasOwnScale,
-                res.res.xmxOff,
-                res.res.fwdXmxBuf,
-                res.res.bckXmxBuf,
-                &res.hmmbuf,
-                NULL,
-            )
-            # sort hits and set bookkeeping attributes
-            res.hits._sort_by_key()
-            res.hits._threshold(self)
+        return res
 
-        # record the query metadata
-        res.hits._query = query
-        res.hits._empty = False
+    cpdef TopHits search_hmm(
+        self,
+        SearchQuery query,
+        SearchTargets sequences
+    ):
+        cdef _PartialSearchResult res
+        res = self._search_hmm_gpu(query, sequences)
+        return res.finish()
 
-        # return the hits
-        return res.hits
+    # ---
 
     @staticmethod
     cdef int _search_loop_gpu(
@@ -1015,44 +1032,16 @@ cdef class CUDAPipeline(Pipeline):
             res.xmxOff = xmxOff
             res.fwdXmxBuf = fwdXmxBuf
             res.bckXmxBuf = bckXmxBuf
-        
-        '''
-        # all of this just to report the correct
-        # number of sequences that passed each filter
-        # in the output ffs...
-        #P7_OPROFILE *om  = p7_oprofile_Copy(hmm->om);
-        #P7_PIPELINE *pli = p7_pipeline_Create(go, om->M, 100, FALSE, p7_SEARCH_SEQS);
-        P7_PIPELINE *pli = p7_pipeline_Create(go, hmm->om->M, 100, FALSE, p7_SEARCH_SEQS);
-        #P7_BG       *bg  = p7_bg_Create(outinfo->abc);
 
-        pli.n_past_msv  = ctx.msvPassNum_h[0];
-        pli.n_past_bias = ctx.biasPassNum_h[0];
-        pli.n_past_vit  = ctx.vitPassNum_h[0];
-        pli.n_past_fwd  = ctx.fwdPassNum_h[0];
-
-        # the total number of sequences and residues
-        # processed by a pipeline are accumulated in
-        # in the pli structure by p7_pli_NewSeq();
-        # in the CPU code this function is called
-        # for every sequence while in the GPU path
-        # it is called (above) only for those sequences
-        # that pass Forward thus we need to set their values
-        # here after the processing loop using the total
-        # number of sequences processed in this buffer
-        # and their total length
-        pli.nseqs = nseq
-        pli.nres  = cuseqs.seqOff_m[nseq]
-
-        # fold this task's hits and pipeline statistics into the model's
-        # shared ones; no need for a critical
-        # section as the pipeline is only updated here, with one
-        # process_seqs() call per model
-        p7_pipeline_Merge(hmm.pli, pli)
-
-        #p7_oprofile_Destroy(om);
-        p7_pipeline_Destroy(pli)
-        #p7_bg_Destroy(bg);
-        '''
+        # update bookeeping in the pipeline without allocating a new one
+        hmm.pli.n_past_msv  = ctx.msvPassNum_h[0]
+        hmm.pli.n_past_bias = ctx.biasPassNum_h[0]
+        hmm.pli.n_past_vit  = ctx.vitPassNum_h[0]
+        hmm.pli.n_past_fwd  = ctx.fwdPassNum_h[0]
+        hmm.pli.nseqs += nseq
+        hmm.pli.nres  += cuseqs.seqOff_m[nseq]
+        if hmm.pli.Z_setby == libhmmer.p7_pipeline.p7_zsetby_e.p7_ZSETBY_NTARGETS:
+            hmm.pli.Z += nseq
 
         # Return 0 to indicate success
         return 0
