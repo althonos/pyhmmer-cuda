@@ -23,7 +23,7 @@ cdef extern from *:
 cimport openmp
 from libc.stdlib cimport malloc, free
 from libc.stdio cimport printf
-from libc.string cimport memcpy
+from libc.string cimport memcpy, memset
 from libcpp.semaphore cimport counting_semaphore
 
 cimport libeasel
@@ -48,6 +48,8 @@ from pyhmmer.easel cimport (
     DigitalSequence,
     DigitalSequenceBlock,
     SequenceFile,
+    VectorF,
+    VectorU8,
 )
 from pyhmmer.plan7 cimport (
     Background,
@@ -505,7 +507,7 @@ cdef extern from * nogil:
         // POP_RANGE;
 
         return eslOK;
-}
+    }
     """
     bint g_do_proc_work
     bint g_do_proc_cpu_work
@@ -591,6 +593,57 @@ cdef size_t INITIAL_DEV_OPROFILE_SIZE = 1024 * 1024
 
 # ---
 
+ctypedef struct partialResult_t:
+    int nseq
+    ESL_SQ **seqs_compact
+    float *fwdPassScr
+    unsigned char *bckHasOwnScale
+    long long *xmxOff
+    float *fwdXmxBuf
+    float *bckXmxBuf
+    
+
+cdef class _PartialSearchResult:
+    """An opaque object representing a partial result from the GPU pipeline.
+    """
+    #
+    cdef hmmBuffer_t      hmmbuf
+    cdef Background       background # owner of hmmbuf.bg
+    cdef Pipeline         pli        # owner of hmmbuf.pli
+    cdef TopHits          hits       # owner of hmmbuf.th
+    cdef OptimizedProfile om         # owner of hmmbuf.om
+
+    #
+    cdef partialResult_t      res
+    cdef DigitalSequenceBlock seqs           # owner of res.seqs_compact
+    cdef VectorF              fwdPassScr     # owner of res.fwdPassScr
+    cdef VectorU8             bckHasOwnScale # owner of res.bckHasOwnScale
+    # cdef VectorI64
+    cdef VectorF              fwdXmxBuf      # owner of fwdXmxBuf
+    cdef VectorF              bckXmxBuf      # owner of bckXmxBuf
+
+    def __cinit__(self):
+        # zero-initialize query buffer
+        self.hmmbuf.bg = NULL
+        self.hmmbuf.pli = NULL
+        self.hmmbuf.th = NULL
+        self.hmmbuf.om = NULL
+        openmp.omp_init_lock(&self.hmmbuf.merge_lock)
+        # zero-initialize result buffer
+        self.res.nseq = 0
+        self.res.seqs_compact = NULL
+        self.res.fwdPassScr = NULL
+        self.res.bckHasOwnScale = NULL
+        self.res.xmxOff = NULL
+        self.res.bckXmxBuf = NULL
+
+    # def __init__(
+    #     self,
+    #     Background background not None,
+    #     Pipeline pipeline not None,
+    # )
+
+
 cdef class CUDAPipeline(Pipeline):
     cdef cudaHmmData_t* _cuhmms
     
@@ -611,7 +664,6 @@ cdef class CUDAPipeline(Pipeline):
         Background background = None,
         *,
         CUDASlot slot not None,
-        # devices=[0],
         **kwargs,
     ):
         super().__init__(alphabet, background, **kwargs)
@@ -674,11 +726,9 @@ cdef class CUDAPipeline(Pipeline):
         cdef str          ty
         cdef int          status
         cdef int          allocM
-        cdef hmmBuffer_t  hmmbuf
         cdef P7_OPROFILE* om     = NULL
-        cdef TopHits      hits   = TopHits(query)
 
-        # --- Check objects ----------------------------------------------------
+        # --- Check objects --------------------------------------------------
 
         # check that the sequence file is in digital mode
         if SearchTargets is SequenceFile:
@@ -704,61 +754,79 @@ cdef class CUDAPipeline(Pipeline):
         elif SearchQuery is OptimizedProfile:
             om = self._get_om_from_query[OptimizedProfile](query)
 
-        # prepare rest
-        hmmbuf.om = om
-        hmmbuf.bg = self.background._bg
-        hmmbuf.pli = self._pli
-        hmmbuf.th = hits._th
-        openmp.omp_init_lock(&hmmbuf.merge_lock)
+        # --- Results preparation --------------------------------------------
 
-        # --- Pipeline preparation -------------------------------------------
+        cdef _PartialSearchResult res = _PartialSearchResult.__new__(_PartialSearchResult)
+        
+        res.hits = TopHits(query)
+        res.hmmbuf.th = res.hits._th
+        
+        res.background = self.background
+        res.hmmbuf.bg = res.background._bg
 
-        # configure the pipeline for the current HMM
-        status = libhmmer.p7_pipeline.p7_pli_NewModel(hmmbuf.pli, hmmbuf.om, hmmbuf.bg)
-        if status == libeasel.eslEINVAL:
-            Pipeline._missing_cutoffs(self._pli, hmmbuf.om)
-        elif status != libeasel.eslOK:
-            raise UnexpectedError(status, "p7_pli_NewModel")
+        res.pli = self
+        res.hmmbuf.pli = res.pli._pli
 
-        # --- CUDA runtime----------------------------------------------------
+        res.om = OptimizedProfile.__new__(OptimizedProfile) # FIXME
+        res.om.alphabet = self.alphabet
+        # local copy of the optimized profile
+        # FIXME: maybe delegate the copy only after some hits are found and 
+        #        the optimized profile is further needed by another thread?
+        res.om._om = libhmmer.impl.p7_oprofile.p7_oprofile_Copy(om)
+        res.hmmbuf.om = res.om._om
+
+        # --- CUDA runtime ---------------------------------------------------
 
         with nogil:
             # Initialize profile LUTs at least once
             libcuhmm.oprofile.optProfileInit(self.slot._slot.dev)
-
             # make sure the pipeline is set to search mode and ready for a new HMM
             self._pli.mode = p7_pipemodes_e.p7_SEARCH_SEQS
             self._pli.nseqs = 0
-
-            # move oprofile to the CUDA device and process sequences
-            # (i.e. search_loop)
-            _hmm_buffer_convert_single(&hmmbuf, self._cuhmms)
+            # move oprofile to the CUDA device and process sequences on the GPU
+            _hmm_buffer_convert_single(&res.hmmbuf, self._cuhmms)
             if SearchTargets is CUDADigitalSequenceBlock:
-                CUDAPipeline._search_loop_cuda(
+                # GPU code
+                CUDAPipeline._search_loop_gpu(
                     self.slot._slot,
                     sequences._cuseqs,
                     self._cuhmms.cuOP_h,
-                    &hmmbuf,
+                    &res.hmmbuf,
                     sequences._length,
                     sequences._refs,
                     # NULL, #outinfo,
+                    &res.res,
                 )
             elif SearchTargets is SequenceFile:
                 raise NotImplementedError("file targets are not supported by CUDA pipeline")
             else:
                 raise NotImplementedError("Pipeline.search_hmm")
+
+            # finish processing on the CPU
+            _finishSeqCpu(
+                res.res.nseq,
+                res.res.seqs_compact,
+                res.res.fwdPassScr,
+                res.res.bckHasOwnScale,
+                res.res.xmxOff,
+                res.res.fwdXmxBuf,
+                res.res.bckXmxBuf,
+                &res.hmmbuf,
+                NULL,
+            )
             # sort hits and set bookkeeping attributes
-            hits._sort_by_key()
-            hits._threshold(self)
+            res.hits._sort_by_key()
+            res.hits._threshold(self)
 
         # record the query metadata
-        hits._query = query
-        hits._empty = False
+        res.hits._query = query
+        res.hits._empty = False
+
         # return the hits
-        return hits
+        return res.hits
 
     @staticmethod
-    cdef int _search_loop_cuda(
+    cdef int _search_loop_gpu(
         #       P7_PIPELINE* pli,
         #       P7_OPROFILE* om,
         #       P7_BG*       bg,
@@ -771,6 +839,7 @@ cdef class CUDAPipeline(Pipeline):
         hmmBuffer_t *hmm,
         int nseq,
         ESL_SQ **seqs,
+        partialResult_t* res,
     ) except 1 nogil:
         """Run the low-level search loop while the GIL is released.
         """
@@ -784,9 +853,17 @@ cdef class CUDAPipeline(Pipeline):
         cdef long long int  xlen
         cdef float*         fwdXmxBuf
         cdef float*         bckXmxBuf
+        cdef int            status
         cdef int            dev             = sinfo.dev
         cdef cuFilterCtx_t* ctx             = sinfo.ctx
         cdef cudaStream_t   stream          = sinfo.stream
+
+        # configure the pipeline for the current HMM
+        status = libhmmer.p7_pipeline.p7_pli_NewModel(hmm.pli, hmm.om, hmm.bg)
+        if status == libeasel.eslEINVAL:
+            Pipeline._missing_cutoffs(hmm.pli, hmm.om)
+        elif status != libeasel.eslOK:
+            raise UnexpectedError(status, "p7_pli_NewModel")
 
         # early exit when there is nothing to process
         if nseq == 0:
@@ -918,16 +995,26 @@ cdef class CUDAPipeline(Pipeline):
             #g_work_counter += 1
 
             #//#pragma omp task affinity(fwdXmxBuf[0])
-            if g_do_proc_cpu_work_final:
-                _finishSeqCpu(npass,
-                            seqs_compact,
-                            fwdPassScr,
-                            bckHasOwnScale,
-                            xmxOff,
-                            fwdXmxBuf,
-                            bckXmxBuf,
-                            hmm,
-                            NULL)
+            # if g_do_proc_cpu_work_final:
+            #     _finishSeqCpu(
+            #         npass,
+            #         seqs_compact,
+            #         fwdPassScr,
+            #         bckHasOwnScale,
+            #         xmxOff,
+            #         fwdXmxBuf,
+            #         bckXmxBuf,
+            #         hmm,
+            #         NULL
+            #     )
+            # interrupt state here
+            res.nseq = npass
+            res.seqs_compact = seqs_compact
+            res.fwdPassScr = fwdPassScr
+            res.bckHasOwnScale = bckHasOwnScale
+            res.xmxOff = xmxOff
+            res.fwdXmxBuf = fwdXmxBuf
+            res.bckXmxBuf = bckXmxBuf
         
         '''
         # all of this just to report the correct
