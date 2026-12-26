@@ -634,11 +634,11 @@ cdef class CUDAPipeline(Pipeline):
 
             xmx_sz = sizeof(float)*xmxBufLen
             if xmx_sz > sinfo.xmxBuf_alloc:
-                    _check_cuda(cuda.bindings.cyruntime.cudaFreeHost(sinfo.fwdXmxBuf_h))
-                    _check_cuda(cuda.bindings.cyruntime.cudaFreeHost(sinfo.bckXmxBuf_h))
-                    sinfo.xmxBuf_alloc = xmx_sz
-                    _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void**>&sinfo.fwdXmxBuf_h, sinfo.xmxBuf_alloc));
-                    _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void**>&sinfo.bckXmxBuf_h, sinfo.xmxBuf_alloc));
+                _check_cuda(cuda.bindings.cyruntime.cudaFreeHost(sinfo.fwdXmxBuf_h))
+                _check_cuda(cuda.bindings.cyruntime.cudaFreeHost(sinfo.bckXmxBuf_h))
+                sinfo.xmxBuf_alloc = xmx_sz
+                _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void**>&sinfo.fwdXmxBuf_h, sinfo.xmxBuf_alloc));
+                _check_cuda(cuda.bindings.cyruntime.cudaMallocHost(<void**>&sinfo.bckXmxBuf_h, sinfo.xmxBuf_alloc));
 
             # copy xmx buffers of passed sequences
             _check_cuda(cuda.bindings.cyruntime.cudaMemcpyAsync(
@@ -693,6 +693,7 @@ cdef class CUDAPipeline(Pipeline):
             res.bckXmxBuf = bckXmxBuf
 
         # update bookeeping in the pipeline without allocating a new one
+        openmp.omp_set_lock(&hmm.merge_lock)
         hmm.pli.n_past_msv  += ctx.msvPassNum_h[0]
         hmm.pli.n_past_bias += ctx.biasPassNum_h[0]
         hmm.pli.n_past_vit  += ctx.vitPassNum_h[0]
@@ -701,6 +702,7 @@ cdef class CUDAPipeline(Pipeline):
         hmm.pli.nres  += cuseqs.seqOff_m[nseq]
         if hmm.pli.Z_setby == libhmmer.p7_pipeline.p7_zsetby_e.p7_ZSETBY_NTARGETS:
             hmm.pli.Z += nseq
+        openmp.omp_unset_lock(&hmm.merge_lock)
 
         # Return 0 to indicate success
         return 0
