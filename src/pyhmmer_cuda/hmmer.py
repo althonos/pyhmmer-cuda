@@ -16,7 +16,11 @@ from pyhmmer.hmmer._base import _ThreadChore
 from .cuda import CUDAPipeline, CUDASlotPool, CUDADigitalSequenceBlock
 
 
-class _SEARCHThreadGPU(_SEARCHThread):
+class _SEARCHThreadCUDA(_SEARCHThread):
+    pipeline_class = CUDAPipeline
+
+
+class _SEARCHThreadCUDAGPU(_SEARCHThread):
     pipeline_class = CUDAPipeline
 
     def __init__(
@@ -80,7 +84,8 @@ class _SEARCHThreadGPU(_SEARCHThread):
         if isinstance(self.targets, (SequenceFile, HMMPressedFile)):
             self.targets.close()
 
-class _SEARCHThreadCPU(_SEARCHThread):
+
+class _SEARCHThreadCUDACPU(_SEARCHThread):
     pipeline_class = CUDAPipeline
 
     def __init__(
@@ -183,7 +188,7 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
     ):
         if isinstance(self.targets, SequenceFile):
             raise NotImplementedError("unsupported query type")
-        return _SEARCHThreadCPU(
+        return _SEARCHThreadCUDACPU(
             targets=self.targets,
             query_queue=query_queue,
             query_count=query_count,
@@ -204,7 +209,7 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
         if isinstance(self.targets, SequenceFile):
             raise NotImplementedError("unsupported query type")
         options = { "slot": self.slot_pool.get(), **self.options }
-        return _SEARCHThreadGPU(
+        return _SEARCHThreadCUDAGPU(
             targets=self.targets,
             query_queue=query_queue,
             query_count=query_count,
@@ -221,7 +226,20 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
         query_count: "multiprocessing.Value[int]",  # type: ignore
         kill_switch: threading.Event,
     ) -> _SEARCHWorker:
-        raise NotImplementedError()
+        if isinstance(self.targets, SequenceFile):
+            raise NotImplementedError
+        else:
+            targets = self.targets  # type: ignore
+        options = { "slot": self.slot_pool.get(), **self.options }
+        return _SEARCHThreadCUDA(
+            targets=targets,
+            query_queue=query_queue,
+            query_count=query_count,
+            kill_switch=kill_switch,
+            callback=self.callback,
+            options=options,
+            builder=self.builder,
+        )
 
     def _multi_threaded(self) -> typing.Iterator["TopHits[_SEARCHQueryType]"]:
         with contextlib.ExitStack() as ctx:
