@@ -1,0 +1,13 @@
+diff --git a/p7_pipeline_tail.c b/p7_pipeline_tail.c
+index 5098d2d..d87c365 100644
+--- a/p7_pipeline_tail.c
++++ b/p7_pipeline_tail.c
+@@ -39,7 +39,7 @@
+ // MB: version of the p7_Pipeline function that DOES NOT include the
+ //     SSV/MSV, Bias, Viterbi, Forward and Backward filters
+ int
+-p7_PipelineTail(P7_PIPELINE *pli, P7_OPROFILE *om, P7_BG *bg, const ESL_SQ *sq, const ESL_SQ *ntsq, P7_TOPHITS *hitlist, float fwdsc)
++p7_PipelineTail(P7_PIPELINE *pli, const P7_OPROFILE *om, const P7_BG *bg, const ESL_SQ *sq, const ESL_SQ *ntsq, P7_TOPHITS *hitlist, float fwdsc)
+ {
+   P7_HIT          *hit     = NULL;     /* ptr to the current hit output data      */
+ #if 0

@@ -1,0 +1,103 @@
+diff --git a/impl_cuda/oprofile.cu b/impl_cuda/oprofile.cu
+index 96befba..5c2c0b4 100644
+--- a/impl_cuda/oprofile.cu
++++ b/impl_cuda/oprofile.cu
+@@ -122,7 +122,7 @@ static void compTableFwd() {
+         return;
+ }
+ 
+-static void getsizeSSV(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void getsizeSSV(const P7_OPROFILE *p7_op, oprofile_t *p) {
+         
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either model or p is NULL!\n", __FILE__, __LINE__);
+@@ -143,7 +143,7 @@ static void getsizeSSV(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void convertSSV(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void convertSSV(const P7_OPROFILE *p7_op, oprofile_t *p) {
+ 
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either p7_op or p is NULL!\n", __FILE__, __LINE__);
+@@ -231,7 +231,7 @@ static void convertSSV(P7_OPROFILE *p7_op, oprofile_t *p) {
+ #endif
+         return;
+ }
+-static void getsizeMSV(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void getsizeMSV(const P7_OPROFILE *p7_op, oprofile_t *p) {
+         
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either model or p is NULL!\n", __FILE__, __LINE__);
+@@ -252,7 +252,7 @@ static void getsizeMSV(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void convertMSV(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void convertMSV(const P7_OPROFILE *p7_op, oprofile_t *p) {
+ 
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either p7_op or p is NULL!\n", __FILE__, __LINE__);
+@@ -350,7 +350,7 @@ static void convertMSV(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void getsizeBias(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void getsizeBias(const P7_OPROFILE *p7_op, oprofile_t *p) {
+         
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either model or p is NULL!\n", __FILE__, __LINE__);
+@@ -367,7 +367,7 @@ static void getsizeBias(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void convertBias(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void convertBias(const P7_OPROFILE *p7_op, oprofile_t *p) {
+ 
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either p7_op or p is NULL!\n", __FILE__, __LINE__);
+@@ -455,7 +455,7 @@ static void convertBias(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void getsizeVit(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void getsizeVit(const P7_OPROFILE *p7_op, oprofile_t *p) {
+         
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either model or p is NULL!\n", __FILE__, __LINE__);
+@@ -479,7 +479,7 @@ static void getsizeVit(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void convertVit(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void convertVit(const P7_OPROFILE *p7_op, oprofile_t *p) {
+ 
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either p7_op or p is NULL!\n", __FILE__, __LINE__);
+@@ -638,7 +638,7 @@ static void convertVit(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void getsizeFwd(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void getsizeFwd(const P7_OPROFILE *p7_op, oprofile_t *p) {
+         
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either model or p is NULL!\n", __FILE__, __LINE__);
+@@ -662,7 +662,7 @@ static void getsizeFwd(P7_OPROFILE *p7_op, oprofile_t *p) {
+         return;
+ }
+ 
+-static void convertFwd(P7_OPROFILE *p7_op, oprofile_t *p) {
++static void convertFwd(const P7_OPROFILE *p7_op, oprofile_t *p) {
+ 
+         if (!p7_op || !p) {
+                 fprintf(stderr, "%s:%d: error, either p7_op or p is NULL!\n", __FILE__, __LINE__);
+@@ -1035,7 +1035,7 @@ void optProfile_from_p7Opt_getSize(P7_OPROFILE *p7_op, oprofile_t *op) {
+         return;
+ }
+ 
+-void optProfile_from_p7Opt_convert_extmem(P7_OPROFILE *p7_op, oprofile_t *op, unsigned char *mem) {
++void optProfile_from_p7Opt_convert_extmem(const P7_OPROFILE *p7_op, oprofile_t *op, unsigned char *mem) {
+ 
+         if (!p7_op || !op) {
+                 fprintf(stderr,

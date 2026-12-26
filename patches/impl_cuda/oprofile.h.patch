@@ -1,5 +1,5 @@
 diff --git a/impl_cuda/oprofile.h b/impl_cuda/oprofile.h
-index 4a4968e..92a4937 100644
+index 4a4968e..353e68c 100644
 --- a/impl_cuda/oprofile.h
 +++ b/impl_cuda/oprofile.h
 @@ -214,12 +214,13 @@ typedef struct {
@@ -17,3 +17,12 @@ index 4a4968e..92a4937 100644
  #if 0
  oprofile_t *optProfileGet_from_p7Opt(int ndevice, int *devices, P7_OPROFILE *p7_op);
  #endif
+@@ -232,7 +233,7 @@ void optProfileDestroyHost(oprofile_t *op);
+ void optProfileDestroyDev(oprofile_t *op);
+ 
+ void optProfile_from_p7Opt_getSize(P7_OPROFILE *p7_op, oprofile_t *op);
+-void optProfile_from_p7Opt_convert_extmem(P7_OPROFILE *p7_op, oprofile_t *op, unsigned char *mem);
++void optProfile_from_p7Opt_convert_extmem(const P7_OPROFILE *p7_op, oprofile_t *op, unsigned char *mem);
+ void optProfileGetHost_from_p7Opt(P7_OPROFILE *p7_op, oprofile_t *op);
+ 
+ #ifdef __cplusplus
