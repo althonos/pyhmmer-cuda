@@ -23,27 +23,27 @@
 
 ## 🗺️ Overview
 
-[HMMER](https://hmmer.org) is a biological sequence analysis tool that uses 
-profile hidden Markov models to search for sequence homologs. HMMER3 is 
-developed and maintained by the [Eddy/Rivas Laboratory](http://eddylab.org/) 
-at Harvard University. Over its different versions its computational pipeline 
-has been extremely well-optimized for CPUs using SIMD[\[1\]](#ref1), leaving little 
-room for performance improvement without novel approaches. Over time, several 
-implementations have been published to allow executing HMMER on accelerators 
+[HMMER](https://hmmer.org) is a biological sequence analysis tool that uses
+profile hidden Markov models to search for sequence homologs. HMMER3 is
+developed and maintained by the [Eddy/Rivas Laboratory](http://eddylab.org/)
+at Harvard University. Over its different versions its computational pipeline
+has been extremely well-optimized for CPUs using SIMD[\[1\]](#ref1), leaving little
+room for performance improvement without novel approaches. Over time, several
+implementations have been published to allow executing HMMER on accelerators
 such as FPGAs[\[2\]](#ref2) or GPUs[\[3\]](#ref3)[\[4\]](#ref4).
 
-[Announced in November 2026](https://blogs.nvidia.com/blog/cuda-x-libraries-agents-accelerate-scientific-discovery/), 
-NVIDIA publicly released [`cu_hpc_hmmer`](https://github.com/NVIDIA/cu_hpc_hmmer), 
-a library by [Mauro Bisson](https://github.com/mauro-bis) which implements the 
-most intensive steps of the HMMER pipeline as CUDA kernels, allowing `hmmsearch` 
-operations to be executed optimally on servers, including multi-GPU or NUMA setups. 
+[Announced in November 2026](https://blogs.nvidia.com/blog/cuda-x-libraries-agents-accelerate-scientific-discovery/),
+NVIDIA publicly released [`cu_hpc_hmmer`](https://github.com/NVIDIA/cu_hpc_hmmer),
+a library by [Mauro Bisson](https://github.com/mauro-bis) which implements the
+most intensive steps of the HMMER pipeline as CUDA kernels, allowing `hmmsearch`
+operations to be executed optimally on servers, including multi-GPU or NUMA setups.
 The many-to-many dispatcher is implemented with OpenMP, based on a previous
-[`hpc_hmmsearch`](https://github.com/Larofeticus/hpc_hmmsearch) CPU-only 
+[`hpc_hmmsearch`](https://github.com/Larofeticus/hpc_hmmsearch) CPU-only
 implementation by [William Arndt](https://github.com/Larofeticus).
 
 This library, `pyhmmer-cuda`, provides a Python interface fully compatible with
-[PyHMMER](https://pyhmmer.readthedocs.io) to support running analyses on CUDA devices. 
-It uses Python threads rather than OpenMP to handle the many-to-many dispatch, and 
+[PyHMMER](https://pyhmmer.readthedocs.io) to support running analyses on CUDA devices.
+It uses Python threads rather than OpenMP to handle the many-to-many dispatch, and
 otherwise reuses the memory layouts, synchronization primitives and CUDA kernels
 of `cu_hpc_hmmer`. It should behave well-enough for single-GPU consumer systems
 and prove easy enough to install to benefit from CUDA-accelerated HMMER out-of-the-box.
@@ -54,31 +54,26 @@ For more complex server setups, `cu_hpc_hmmer` remains the preferable option.
 ### ✔ What works
 
 - Loading data onto the CUDA devices ahead-of-time using a new
-  `CUDADigitalSequenceBlock` subclass; it otherwise behaves like a 
+  `CUDADigitalSequenceBlock` subclass; it otherwise behaves like a
   `DigitalSequenceBlock`.
 - Using a `CUDAPipeline` to run the HMMER search loop on a `HMM` obtained
   from PyHMMER and using it to search sequences on a CUDA device.
 - Using `hmmsearch` to run the many-to-many search pipeline on CUDA devices
   using multiple Python threads.
+- Many-to-many comparisons are efficiently: a first thread pool handles passing
+  queries to the GPU and handling the filter, while a second thread pool handles
+  the domain definition for the hits. Unlike `cu_hpc_hmmsearch`, the pools do
+  not implement work-stealing, so each thread is still responsible for all the
+  hits from a single query.
 
 ### ✘ What doesn't work (*yet*)
 
-- Targets are not chunked so far: By default when running `CUDAPipeline.search_hmm` 
+- Targets are not chunked so far: By default when running `CUDAPipeline.search_hmm`
   or when using `pyhmmer_cuda.hmmer.hmmsearch` all sequences will be sent on the
   CUDA devices. If there are too many queries, it's the user's responsibility to
   split them across successive `hmmsearch` calls.
-- Many-to-many comparisons are not handled as efficiently as in `cu_hpc_hmmer`, 
-  where the post-processing for hits is shared between threads to reduced latency:
-  in `pyhmmer-cuda`, each thread receives a single query HMM, copies it to the 
-  CUDA device for that thread, launches the CUDA kernels, retrieves the results 
-  and post-processes the hits. A more efficient solution would maintain two 
-  independent thread pools, one for the GPU dispatch and one for the 
-  CPU post-processing.
 - HMMs are not grouped in the same buffer like in `cu_hpc_hmmer`; instead each
-  `CUDAPipeline` maintains its own query buffer and its own device slot. This
-  also means that there cannot be more active threads than device streams
-  (unlike `cu_hpc_hmmer`).
-
+  `CUDAPipeline` maintains its own query buffer and its own device slot.
 
 ## 🔧 Installing
 
@@ -89,9 +84,9 @@ $ pip install git+https://github.com/althonos/pyhmmer-cuda
 ```
 
 The upstream code has been patched to support older versions of CUDA as well
-(tested on CUDA architecture `75` and `120` with my own GPUs). By default, the 
-package builds for  the ``native`` CUDA architecture. The CUDA architectures to 
-build for can be controled by setting the `PYHMMER_CUDA_ARCHITECTURES` environment 
+(tested on CUDA architecture `75` and `120` with my own GPUs). By default, the
+package builds for  the ``native`` CUDA architecture. The CUDA architectures to
+build for can be controled by setting the `PYHMMER_CUDA_ARCHITECTURES` environment
 variable or the `cmake.define.PYHMMER_CUDA_ARCHITECTURES` config option to any value
 [supported by CMake](https://cmake.org/cmake/help/latest/prop_tgt/CUDA_ARCHITECTURES.html).
 
@@ -109,7 +104,7 @@ an academic work, for instance as:
 Detailed references are available on the [Publications page](https://pyhmmer.readthedocs.io/en/stable/guide/publications.html) of the
 [online documentation](https://pyhmmer.readthedocs.io/).
 
-<!-- 
+<!--
 ## 📖 Documentation
 
 A complete [API reference](https://pyhmmer.readthedocs.io/en/stable/api/) can
@@ -133,19 +128,23 @@ with pyhmmer.easel.SequenceFile("pyhmmer/tests/data/seqs/938293.PRJEB85.HG003687
     sequences = seq_file.read_block()
 
 with pyhmmer.plan7.HMMFile("pyhmmer/tests/data/hmms/txt/t2pks.hmm") as hmm_file:
-    for hits in pyhmmer_cuda.hmmer.hmmsearch(hmm_file, sequences, cpus=8):
+    for hits in pyhmmer_cuda.hmmer.hmmsearch(
+      hmm_file, sequences, cpus=8, streams=6, devices=[0]
+    ):
       print(f"HMM {hits.query.name} found {len(hits)} hits in the target sequences")
 ```
 
-The `cpus` parameter will also control the number of CUDA streams (***for now***).
-By default, `pyhmmer_cuda` will attempt to use all *logical* cores 
-(unlike `pyhmmer` which uses all *physical* cores) as reported by `psutil`.
-
+The `streams` parameter controls the number of GPU streams, and the number of
+threads in the thread pool passing queries to the GPU. The `cpus` parameters
+control the size of the CPU thread pool, which handles the post-processing of
+the hits that pass the pipeline filters. The GPU pool should be large enough
+to maximize the GPU occupancy, while the CPU pool should be large enough to
+process the partial results emitted by the CUDA pipeline.
 
 ## ⏱️ Benchmarks
 
-To test on a real usecase, we compare the `hmmsearch` runs on a FASTA file 
-containing 5,715 protein sequences extracted from the genome of 
+To test on a real usecase, we compare the `hmmsearch` runs on a FASTA file
+containing 5,715 protein sequences extracted from the genome of
 *Pseudomonas aeruginosa PAO1* ([`NC_002516.2`](https://www.ncbi.nlm.nih.gov/nuccore/NC_002516.2))
 with version 38.0 of the [Pfam](https://pfam.xfam.org/) HMM library containing
 25,545 HMMs (loaded from binary format). Wall time average of 3 runs after a warm-up run.
@@ -181,14 +180,14 @@ Contributions are more than welcome! See [`CONTRIBUTING.md`](https://github.com/
 ## ⚖️ License
 
 This library is provided under the [MIT License](https://choosealicense.com/licenses/mit/).
-The `cu_hpc_hmmer` source is used and redistributed under the 
+The `cu_hpc_hmmer` source is used and redistributed under the
 [BSD 3-clause](https://choosealicense.com/licenses/bsd-3-clause/) license.
 See `vendor/cu_hpc_hmmer/NOTICE` for more information.
 
 *This project is in no way affiliated, sponsored, or otherwise endorsed by
-NVIDIA Corporation. NVIDIA and CUDA are trademarks and/or registered trademarks 
-of NVIDIA Corporation in the U.S. and other countries. This software was 
-developed by [Martin Larralde](https://github.com/althonos) during his 
+NVIDIA Corporation. NVIDIA and CUDA are trademarks and/or registered trademarks
+of NVIDIA Corporation in the U.S. and other countries. This software was
+developed by [Martin Larralde](https://github.com/althonos) during his
 post-doctoral research project at the [Idiap](https://www.idiap.ch/) in
 the [Human-Centered Health AI](https://idiap.ch/en/research/groups/human-centered-health-ai) group.*
 
