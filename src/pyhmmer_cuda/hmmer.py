@@ -131,7 +131,6 @@ class _SEARCHThreadCPU(_SEARCHThread):
             # and then mark the hits as "found" using a `threading.Event`
             try:
                 hits = self.process(chore.query)
-                # self.results_queue.put(chore, timeout=1)
                 chore.complete(hits)
             except BaseException as exc:
                 self.kill()
@@ -148,6 +147,7 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
         targets: _T,
         cpus: int = 0,
         streams: int = 6,
+        devices: typing.Sequence[int] = [0],
         callback: typing.Optional[typing.Callable[[_Q, int], None]] = None,
         builder: typing.Optional[Builder] = None,
         timeout: int = 1,
@@ -169,7 +169,8 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
         self.streams = streams
         self.slot_pool = CUDASlotPool(
             nstream=self.streams,
-            seq_buffer_len=len(targets)
+            seq_buffer_len=len(targets),
+            devices=devices,
         )
 
     def _new_cpu_worker(
@@ -307,7 +308,6 @@ def hmmsearch(
     cpus: int = 0,
     streams: int = 6,
     callback: Optional[Callable[[_P, int], None]] = None,
-    # backend: "BACKEND" = "threading",
     # parallel: Optional["PARALLEL"] = None,
     **options,  # type: Unpack[PipelineOptions]
 ) -> typing.Iterator["TopHits[_P]"]:
@@ -322,18 +322,18 @@ def hmmsearch(
     elif isinstance(sequences, DigitalSequenceBlock):
         alphabet = alphabet or sequences.alphabet
         targets = sequences
-        if isinstance(sequences, CUDADigitalSequenceBlock):
+        if isinstance(sequences, CUDADigitalSequenceBlock) and set(sequences.devices) == set(devices):
             targets = sequences
         else:
-            targets = CUDADigitalSequenceBlock(alphabet, sequences)
+            targets = CUDADigitalSequenceBlock(alphabet, sequences, devices=devices)
     else:
         queries = peekable(queries)
         try:
             alphabet = alphabet or queries.peek().alphabet or Alphabet.amino()
-            targets = CUDADigitalSequenceBlock(alphabet, sequences)
+            targets = CUDADigitalSequenceBlock(alphabet, sequences, devices=devices)
         except StopIteration:
             alphabet = alphabet or Alphabet.amino()
-            targets = CUDADigitalSequenceBlock(alphabet)
+            targets = CUDADigitalSequenceBlock(alphabet, devices=devices)
 
     # start the dispatcher
     if "alphabet" not in options:
