@@ -355,9 +355,7 @@ cdef class _PartialSearchResult:
 
 cdef class CUDAPipeline(Pipeline):
     cdef cudaHmmData_t* _cuhmms
-
     cdef readonly CUDASlot slot
-    cdef slotInfo_t* sinfo
     # cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
     # cdef int ndev
 
