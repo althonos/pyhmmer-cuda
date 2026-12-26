@@ -42,10 +42,11 @@ class _SEARCHThreadGPU(_SEARCHThread):
         self.results_queue = results_queue
 
     def process(self, query):
-        # if self.pipeline is None:
-        self.pipeline = self.pipeline_class(**self.pipeline_options)
+        if self.pipeline is None:
+            self.pipeline = self.pipeline_class(**self.pipeline_options)
         results = self.pipeline._search_hmm_gpu(query, self.targets)
-        # self.pipeline.clear()
+        self.callback(query, self.query_count.value)  # type: ignore
+        self.pipeline.clear()
         return results
 
     def run(self) -> None:
