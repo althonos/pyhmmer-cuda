@@ -24,13 +24,14 @@ cimport openmp
 from libc.stdlib cimport malloc, free
 from libc.stdio cimport printf
 from libc.string cimport memcpy, memset
-from libcpp.semaphore cimport counting_semaphore
+from libcpp.string cimport string
 
 cimport libeasel
 cimport libhmmer.p7_bg
 cimport libhmmer.p7_pipeline
 cimport libhmmer.p7_profile
 cimport libhmmer.p7_tophits
+cimport libhmmer.impl.p7_omx
 cimport libhmmer.impl.p7_oprofile
 cimport libhmmer.modelconfig
 from libeasel.sq cimport ESL_SQ
@@ -71,6 +72,7 @@ from cuda.bindings.cyruntime cimport cudaError_t, cudaStream_t, cudaMemcpyKind
 cimport libcuhmm.oprofile
 cimport libcuhmm.cu_slot
 cimport libcuhmm.cu_hpc_utils
+cimport libcuhmm.p7_pipeline
 from libcuhmm.oprofile cimport oprofile_t
 from libcuhmm.cu_slot cimport slotPool_t, slotInfo_t
 from libcuhmm.cu_hpc_utils cimport cudaHmmData_t, cudaSeqData_t
@@ -643,13 +645,129 @@ cdef class _PartialSearchResult:
     #     Pipeline pipeline not None,
     # )
 
+    @staticmethod
+    cdef int _finish_seq_cpu(
+        int nseq,
+        ESL_SQ **seqs_compact,
+        float *fwdPassScr,
+        unsigned char *bckHasOwnScale,
+        long long *xmxOff,
+        float *fwdXmxBuf,
+        float *bckXmxBuf,
+        hmmBuffer_t *hmm,
+        void *outinfo
+    ) except 1 nogil:
+        
+        cdef int           i
+        cdef string        err
+        cdef long long int xoff
+        cdef long long int xlen
+        cdef float         fwdsc
+        cdef P7_OPROFILE*  om    = NULL
+        cdef P7_BG*        bg    = NULL
+        cdef P7_PIPELINE*  pli   = NULL
+        cdef P7_TOPHITS*   th    = NULL
+
+        if nseq > 0:
+
+            # private profile, background model, pipeline and hit list for this task
+            om  = libhmmer.impl.p7_oprofile.p7_oprofile_Copy(hmm.om)
+            bg  = libhmmer.p7_bg.p7_bg_Create(hmm.bg.abc)
+            pli = libhmmer.p7_pipeline.p7_pipeline_Create(NULL, om.M, 100, False, p7_pipemodes_e.p7_SEARCH_SEQS)
+            th  = libhmmer.p7_tophits.p7_tophits_Create()
+
+            # Every work unit must judge candidate hits against the same search
+            # space. At the default Z_setby == p7_ZSETBY_NTARGETS, p7_pli_NewSeq()
+            # keeps resetting pli->Z to this unit's *running* sequence count, so
+            # p7_pli_TargetReportable() depends on how the dynamic load balancer
+            # happened to split the buffer. That varies run to run, so the set of
+            # hits created (including ones later rejected) varies too -- and
+            # p7_tophits_Targets() sizes its columns from the whole list, so the
+            # output reflows. Merging is unaffected: the master pipeline keeps
+            # Z_setby == p7_ZSETBY_NTARGETS and still accumulates the true total.
+            # if (outinfo->nseq_db > 0) {
+            #        pli->Z       = (double) outinfo->nseq_db;
+            #        pli->Z_setby = p7_ZSETBY_OPTION;   /* stops p7_pli_NewSeq overwriting Z */
+            # }
+
+            if not pli.do_biasfilter:
+                raise NotImplementedError("Pipeline path without Bias filter not yet implmenented in GPU!")
+            if pli.mode == p7_pipemodes_e.p7_SCAN_MODELS:  # FIXME: unreachable?
+                raise NotImplementedError("SCAN MODEL pipeline path not yet implmenented in GPU!")
+
+            libhmmer.p7_pipeline.p7_pli_NewModel(pli, om, bg)
+            for i in range(nseq):
+                fwdsc = fwdPassScr[i]
+
+                # this accumulates pli->nseqs and pli->nres
+                # only for the passed sequences and they are
+                # overwritten after the loop with the correct value
+                # but I'll keep it here because if also sets:
+                #
+                # if (pli->Z_setby == p7_ZSETBY_NTARGETS && pli->mode == p7_SEARCH_SEQS) pli->Z = pli->nseqs;
+                #
+                libhmmer.p7_pipeline.p7_pli_NewSeq(pli, seqs_compact[i])
+                libhmmer.p7_bg.p7_bg_SetLength(bg, seqs_compact[i].n)
+                libhmmer.impl.p7_oprofile.p7_oprofile_ReconfigLength(om, seqs_compact[i].n)
+
+                # copy into p7 structures:
+                #   * fwd xmx buffer
+                #   * bck xmx buffer
+                #   * hasOwnScale
+
+                xoff = xmxOff[i]
+                xlen = xmxOff[i+1] - xoff
+
+                libhmmer.impl.p7_omx.p7_omx_GrowTo(pli.oxf, om.M, 0, seqs_compact[i].n)
+                libhmmer.impl.p7_omx.p7_omx_GrowTo(pli.oxb, om.M, 0, seqs_compact[i].n)
+
+                if xlen != (seqs_compact[i].n+1)*6:
+                    # err = "%s:%d: error, returned xmx cuda buffer has wrong size for sequence %d/%d  with length %ld, should be %ld instead of %lld\n"
+                    # libhmmer.p7_Fail(err.data(), __FILE__, __LINE__, i, nseq, seqs_compact[i].n, (seqs_compact[i].n+1)*6, xlen)
+                    raise RuntimeError("xmx cuda buffer has wrong size")
+
+                memcpy(pli.oxf.xmx, fwdXmxBuf+xoff, sizeof(float)*xlen);
+                memcpy(pli.oxb.xmx, bckXmxBuf+xoff, sizeof(float)*xlen);
+
+                pli.oxf.M = om.M
+                pli.oxf.L = seqs_compact[i].n
+                pli.oxf.has_own_scales = True # shouldn't be necessary
+
+                pli.oxb.M = om.M
+                pli.oxb.L = seqs_compact[i].n
+                pli.oxb.has_own_scales = bool(bckHasOwnScale[i])
+
+                status = libcuhmm.p7_pipeline.p7_PipelineTail(pli, om, bg, seqs_compact[i], NULL, th, fwdsc) 
+                if status != libeasel.eslOK:
+                    raise UnexpectedError(status, "p7_PipelineTail")
+                libhmmer.p7_pipeline.p7_pipeline_Reuse(pli)
+
+            openmp.omp_set_lock(&hmm.merge_lock)
+            libhmmer.p7_tophits.p7_tophits_Merge(hmm.th, th)
+            openmp.omp_unset_lock(&hmm.merge_lock)
+
+            libhmmer.impl.p7_oprofile.p7_oprofile_Destroy(om)
+            libhmmer.p7_bg.p7_bg_Destroy(bg)
+            libhmmer.p7_pipeline.p7_pipeline_Destroy(pli)
+            libhmmer.p7_tophits.p7_tophits_Destroy(th)
+
+            free(seqs_compact)
+            free(fwdPassScr)
+            free(bckHasOwnScale)
+            free(xmxOff)
+            free(fwdXmxBuf)
+            free(bckXmxBuf)
+
+        return 0
+
     cpdef TopHits finish(self):
         # guard to avoid being called more than once
         if self.hits is None:
             raise RuntimeError("finish() called more than once")
         # finish processing on the CPU
         with nogil:
-            _finishSeqCpu(
+            _PartialSearchResult._finish_seq_cpu(
+            # _finishSeqCpu(
                 self.res.nseq,
                 self.res.seqs_compact,
                 self.res.fwdPassScr,

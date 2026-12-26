@@ -307,6 +307,7 @@ def hmmsearch(
     *,
     cpus: int = 0,
     streams: int = 6,
+    devices: typing.Sequence[int] = [0],
     callback: Optional[Callable[[_P, int], None]] = None,
     # parallel: Optional["PARALLEL"] = None,
     **options,  # type: Unpack[PipelineOptions]
