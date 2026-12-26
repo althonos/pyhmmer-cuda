@@ -234,8 +234,11 @@ cdef class _PartialSearchResult:
         if nseq > 0:
 
             # private profile, background model, pipeline and hit list for this task
-            om  = libhmmer.impl.p7_oprofile.p7_oprofile_Copy(hmm.om)
-            bg  = libhmmer.p7_bg.p7_bg_Create(hmm.bg.abc)
+            # NB(@althonos): no need for a private copy, as this object already
+            #                owns the optimized profile (copy created at the
+            #                end of CUDAPipeline._search_loop_gpu)
+            om  = hmm.om
+            bg  = hmm.bg #libhmmer.p7_bg.p7_bg_Create(hmm.bg.abc)
             pli = libhmmer.p7_pipeline.p7_pipeline_Create(NULL, om.M, 100, False, p7_pipemodes_e.p7_SEARCH_SEQS)
             th  = libhmmer.p7_tophits.p7_tophits_Create()
 
@@ -309,8 +312,8 @@ cdef class _PartialSearchResult:
             libhmmer.p7_tophits.p7_tophits_Merge(hmm.th, th)
             openmp.omp_unset_lock(&hmm.merge_lock)
 
-            libhmmer.impl.p7_oprofile.p7_oprofile_Destroy(om)
-            libhmmer.p7_bg.p7_bg_Destroy(bg)
+            # libhmmer.impl.p7_oprofile.p7_oprofile_Destroy(om)
+            # libhmmer.p7_bg.p7_bg_Destroy(bg)
             libhmmer.p7_pipeline.p7_pipeline_Destroy(pli)
             libhmmer.p7_tophits.p7_tophits_Destroy(th)
 
@@ -430,11 +433,12 @@ cdef class CUDAPipeline(Pipeline):
         assert query is not None
         assert sequences is not None
 
-        cdef size_t       L
-        cdef str          ty
-        cdef int          status
-        cdef int          allocM
-        cdef P7_OPROFILE* om     = NULL
+        cdef size_t               L
+        cdef str                  ty
+        cdef int                  status
+        cdef int                  allocM
+        cdef P7_OPROFILE*         om     = NULL
+        cdef _PartialSearchResult res    = None
 
         # --- Check objects --------------------------------------------------
 
@@ -462,26 +466,16 @@ cdef class CUDAPipeline(Pipeline):
         elif SearchQuery is OptimizedProfile:
             om = self._get_om_from_query[OptimizedProfile](query)
 
-        # --- Results preparation --------------------------------------------
+        # --- Results buffer preparation -------------------------------------
 
-        cdef _PartialSearchResult res = _PartialSearchResult.__new__(_PartialSearchResult)
-
+        res = _PartialSearchResult.__new__(_PartialSearchResult)
         res.hits = TopHits(query)
         res.hmmbuf.th = res.hits._th
-
         res.background = self.background
         res.hmmbuf.bg = res.background._bg
-
         res.pli = self
         res.hmmbuf.pli = res.pli._pli
-
-        res.om = OptimizedProfile.__new__(OptimizedProfile) # FIXME
-        res.om.alphabet = self.alphabet
-        # local copy of the optimized profile
-        # FIXME: maybe delegate the copy only after some hits are found and
-        #        the optimized profile is further needed by another thread?
-        res.om._om = libhmmer.impl.p7_oprofile.p7_oprofile_Copy(om)
-        res.hmmbuf.om = res.om._om
+        res.hmmbuf.om = om
 
         # --- CUDA runtime ---------------------------------------------------
 
@@ -509,6 +503,16 @@ cdef class CUDAPipeline(Pipeline):
                 raise NotImplementedError("file targets are not supported by CUDA pipeline")
             else:
                 raise NotImplementedError("Pipeline.search_hmm")
+
+        # copy the optimized profile as the pipeline will need to do some 
+        # in-place modifications to run the domain definition if any sequences
+        # passed the pipeline filters
+        if res.res.nseq > 0:
+            if SearchQuery is OptimizedProfile:
+                res.om = query.copy()
+            else:
+                res.om = self.opt.copy()
+            res.hmmbuf.om = res.om._om
 
         assert res.hits is not None
         return res
