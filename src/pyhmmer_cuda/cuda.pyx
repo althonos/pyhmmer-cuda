@@ -1009,22 +1009,6 @@ cdef class CUDAPipeline(Pipeline):
             memcpy(fwdXmxBuf, sinfo.fwdXmxBuf_h, sizeof(float)*xlen)
             memcpy(bckXmxBuf, sinfo.bckXmxBuf_h, sizeof(float)*xlen)
 
-            #pragma omp atomic update relaxed
-            #g_work_counter += 1
-
-            #//#pragma omp task affinity(fwdXmxBuf[0])
-            # if g_do_proc_cpu_work_final:
-            #     _finishSeqCpu(
-            #         npass,
-            #         seqs_compact,
-            #         fwdPassScr,
-            #         bckHasOwnScale,
-            #         xmxOff,
-            #         fwdXmxBuf,
-            #         bckXmxBuf,
-            #         hmm,
-            #         NULL
-            #     )
             # interrupt state here
             res.nseq = npass
             res.seqs_compact = seqs_compact
@@ -1035,10 +1019,10 @@ cdef class CUDAPipeline(Pipeline):
             res.bckXmxBuf = bckXmxBuf
 
         # update bookeeping in the pipeline without allocating a new one
-        hmm.pli.n_past_msv  = ctx.msvPassNum_h[0]
-        hmm.pli.n_past_bias = ctx.biasPassNum_h[0]
-        hmm.pli.n_past_vit  = ctx.vitPassNum_h[0]
-        hmm.pli.n_past_fwd  = ctx.fwdPassNum_h[0]
+        hmm.pli.n_past_msv  += ctx.msvPassNum_h[0]
+        hmm.pli.n_past_bias += ctx.biasPassNum_h[0]
+        hmm.pli.n_past_vit  += ctx.vitPassNum_h[0]
+        hmm.pli.n_past_fwd  += ctx.fwdPassNum_h[0]
         hmm.pli.nseqs += nseq
         hmm.pli.nres  += cuseqs.seqOff_m[nseq]
         if hmm.pli.Z_setby == libhmmer.p7_pipeline.p7_zsetby_e.p7_ZSETBY_NTARGETS:
