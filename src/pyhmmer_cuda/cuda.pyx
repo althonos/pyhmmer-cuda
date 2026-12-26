@@ -170,6 +170,10 @@ ctypedef struct partialResult_t:
 
 cdef class _PartialSearchResult:
     """An opaque object representing a partial result from the GPU pipeline.
+
+    Call `_PartialSearchResult.finish` to run the domain definition and 
+    obtain the finalized `~pyhmmer.plan7.TopHits` for the ongoing query.
+
     """
     #
     cdef hmmBuffer_t      hmmbuf
@@ -218,7 +222,6 @@ cdef class _PartialSearchResult:
         float *fwdXmxBuf,
         float *bckXmxBuf,
         hmmBuffer_t *hmm,
-        void *outinfo
     ) except 1 nogil:
         
         cdef int           i
@@ -251,6 +254,7 @@ cdef class _PartialSearchResult:
             # p7_tophits_Targets() sizes its columns from the whole list, so the
             # output reflows. Merging is unaffected: the master pipeline keeps
             # Z_setby == p7_ZSETBY_NTARGETS and still accumulates the true total.
+            # FIXME
             # if (outinfo->nseq_db > 0) {
             #        pli->Z       = (double) outinfo->nseq_db;
             #        pli->Z_setby = p7_ZSETBY_OPTION;   /* stops p7_pli_NewSeq overwriting Z */
@@ -326,14 +330,21 @@ cdef class _PartialSearchResult:
 
         return 0
 
+    @property
+    def query(self):
+        """`HMM`, `Profile` or `OptimizedProfile`: the search query.
+        """
+        return self.hits.query
+
     cpdef TopHits finish(self):
+        """Run the domain definition and finish computing the hits.
+        """
         # guard to avoid being called more than once
         if self.hits is None:
             raise RuntimeError("finish() called more than once")
         # finish processing on the CPU
         with nogil:
             _PartialSearchResult._finish_seq_cpu(
-            # _finishSeqCpu(
                 self.res.nseq,
                 self.res.seqs_compact,
                 self.res.fwdPassScr,
@@ -342,7 +353,6 @@ cdef class _PartialSearchResult:
                 self.res.fwdXmxBuf,
                 self.res.bckXmxBuf,
                 &self.hmmbuf,
-                NULL,
             )
             # sort hits and set bookkeeping attributes
             self.hits._sort_by_key()
@@ -354,13 +364,33 @@ cdef class _PartialSearchResult:
 
 
 cdef class CUDAPipeline(Pipeline):
+    """A CUDA-accelerated HMMER3 pipeline.
+
+    The Plan7 pipeline is composed of a multiple filters to eliminate false 
+    positives before running the full forward-backward algorithm and 
+    the domain definition for hit sequences. ``cu_hpc_hmmer`` provides CUDA
+    kernels to run the pre-filters and the forward-backward algorithms on
+    the GPU, leaving only the domain definition to be done on the CPU.
+
+    This class provides a `~pyhmmer.plan7.Pipeline` implementation in which 
+    `~CUDAPipeline.search_hmm` runs the search loop on the GPU. To do so, the
+    pipeline needs to be instantiated with a `~pyhmmer_cuda.cuda.CUDASlot`,
+    which controls the pipeline's access to a GPU as controled in a 
+    `~pyhmmer_cuda.cuda.CUDASlotPool`.
+
+    Attributes:
+        alphabet (`~pyhmmer.easel.Alphabet`): The alphabet for which the
+            pipeline is configured.
+        background (`~pyhmmer.plan7.Background`): The null background model
+            to use to compute scores.
+        randomness (`~pyhmmer.easel.Randomness`): The random number generator
+            being used by the pipeline.
+        slot (`~pyhmmer_cuda.cuda.CUDASlot`): The CUDA slot used by the 
+            pipeline to submit computations to the GPU.
+
+    """
     cdef cudaHmmData_t* _cuhmms
     cdef readonly CUDASlot slot
-    # cdef int[PYHMMER_COMPILE_TIME_MAX_GPUS] devs
-    # cdef int ndev
-
-    M_HINT = 1         # default model size
-    L_HINT = 1         # default sequence size
 
     def __cinit__(self):
         self._cuhmms = NULL
@@ -418,9 +448,6 @@ cdef class CUDAPipeline(Pipeline):
             raise TypeError(f"Expected HMM, Profile or OptimizedProfile, found {ty}")
 
     # --- Methods ------------------------------------------------------------
-
-    cpdef list arguments(self):
-        raise NotImplementedError("CUDAPipeline.arguments")
 
     cpdef _PartialSearchResult _search_hmm_gpu(
         self,
@@ -520,6 +547,32 @@ cdef class CUDAPipeline(Pipeline):
         SearchQuery query,
         SearchTargets sequences
     ):
+        """
+        Run the pipeline using a query HMM against a sequence database.
+
+        Arguments:
+            query (`HMM`, `Profile` or `OptimizedProfile`): The object to use
+                to query the sequence database.
+            sequences (`~pyhmmer_cuda.cuda.CUDADigitalSequenceBlock`): The 
+                target sequences to query with the HMM, pre-loaded in memory
+                in a CUDA-compatible buffer.
+
+        Returns:
+            `~pyhmmer.plan7.TopHits`: the hits found in the sequence database.
+
+        Raises:
+            `ValueError`: When the pipeline is configured to use model-specific
+                reporting thresholds but the `HMM` query doesn't have the right
+                cutoffs available.
+            `~pyhmmer.errors.AlphabetMismatch`: When the alphabet of the
+                current pipeline does not match the alphabet of the given
+                HMM.
+
+        Hint:
+            This method corresponds to running ``hmmsearch`` with the
+            ``query`` HMM against the ``sequences`` database.
+
+        """
         cdef _PartialSearchResult res
         res = self._search_hmm_gpu(query, sequences)
         return res.finish()
@@ -528,12 +581,6 @@ cdef class CUDAPipeline(Pipeline):
 
     @staticmethod
     cdef int _search_loop_gpu(
-        #       P7_PIPELINE* pli,
-        #       P7_OPROFILE* om,
-        #       P7_BG*       bg,
-        # const ESL_SQ**     sq,
-        # const size_t       n_targets,
-        #       P7_TOPHITS*  th,
         slotInfo_t* sinfo,
         cudaSeqData_t *cuseqs,
         oprofile_t *cuOP_h,
