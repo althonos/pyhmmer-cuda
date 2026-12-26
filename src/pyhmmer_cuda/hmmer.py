@@ -205,10 +205,11 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
         query_count,
         results_queue,
         kill_switch,
+        slot,
     ):
         if isinstance(self.targets, SequenceFile):
             raise NotImplementedError("unsupported query type")
-        options = { "slot": self.slot_pool.get(), **self.options }
+        options = { "slot": slot, **self.options }
         return _SEARCHThreadCUDAGPU(
             targets=self.targets,
             query_queue=query_queue,
@@ -257,7 +258,8 @@ class _CUDASEARCHDispatcher(_SEARCHDispatcher):
             # create and launch one pipeline thread per GPU stream
             gpu_workers = []
             for _ in range(self.streams):
-                worker = self._new_gpu_worker(query_queue, query_count, results_queue, kill_switch)
+                slot = ctx.enter_context(self.slot_pool.get())
+                worker = self._new_gpu_worker(query_queue, query_count, results_queue, kill_switch, slot)
                 worker.start()
                 gpu_workers.append(worker)
 
